@@ -17,10 +17,15 @@ import (
 	sqlitecode "modernc.org/sqlite/lib"
 )
 
-func databaseError(err error) error {
+// Only the aggregate load can classify this key as missing.
+func loadError(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return errors.Join(persist.ErrNotFound, err)
 	}
+	return databaseError(err)
+}
+
+func databaseError(err error) error {
 	var failure *sqlite.Error
 	if errors.As(err, &failure) {
 		switch failure.Code() & 0xff {
@@ -43,7 +48,7 @@ func applicationStore(db *sql.DB) persist.FuncStore[string, string, *sql.Tx] {
 		var from string
 		var version uint64
 		if err := tx.QueryRowContext(ctx, "SELECT state, version FROM aggregates WHERE id = ?", key).Scan(&from, &version); err != nil {
-			return "", databaseError(err)
+			return "", loadError(err)
 		}
 		next, err := step(ctx, from, tx)
 		if err != nil {
@@ -113,10 +118,27 @@ func TestApplicationAdapterConformance(t *testing.T) {
 			Load: func(ctx context.Context, key string) (string, error) {
 				var state string
 				err := db.QueryRowContext(ctx, "SELECT state FROM aggregates WHERE id = ?", key).Scan(&state)
-				return state, databaseError(err)
+				return state, loadError(err)
 			},
 		}
 	})
+}
+
+func insertPayment(ctx context.Context, tx *sql.Tx, orderID, commandID string) error {
+	result, err := tx.ExecContext(ctx,
+		"INSERT INTO outbox (command_id, aggregate_id, event_type) VALUES (?, ?, 'order.paid')",
+		commandID, orderID)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return errors.New("expected one order.paid outbox record")
+	}
+	return nil
 }
 
 func TestStateAndOutboxShareTransaction(t *testing.T) {
@@ -131,7 +153,7 @@ func TestStateAndOutboxShareTransaction(t *testing.T) {
 				From: "pending", Event: "pay", To: "paid",
 				Do: func(ctx context.Context, tx *sql.Tx) error {
 					calls++
-					if _, err := tx.ExecContext(ctx, "INSERT INTO outbox VALUES ('command-1', 'order-1', 'order.paid')"); err != nil {
+					if err := insertPayment(ctx, tx, "order-1", "command-1"); err != nil {
 						return err
 					}
 					switch mode {
@@ -182,16 +204,65 @@ func TestStateAndOutboxShareTransaction(t *testing.T) {
 
 func TestOutboxCommandIDIsDurablyUnique(t *testing.T) {
 	db := openDatabase(t)
-	store := applicationStore(db)
-	for range 2 {
-		if _, err := store.Update(context.Background(), "order-1", func(ctx context.Context, _ string, tx *sql.Tx) (string, error) {
-			_, err := tx.ExecContext(ctx, "INSERT INTO outbox VALUES ('command-1', 'order-1', 'order.paid') ON CONFLICT (command_id) DO NOTHING")
-			return "paid", err
-		}); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := db.Exec("INSERT INTO aggregates VALUES ('order-2', 'pending', 0)"); err != nil {
+		t.Fatal(err)
 	}
-	assertDatabase(t, db, "paid", 2, 1)
+	store := applicationStore(db)
+	type command struct {
+		tx      *sql.Tx
+		orderID string
+	}
+	machine := statemachine.MustCompile([]statemachine.Transition[string, string, command]{{
+		From: "pending", Event: "pay", To: "paid",
+		Do: func(ctx context.Context, cmd command) error {
+			return insertPayment(ctx, cmd.tx, cmd.orderID, "command-1")
+		},
+	}})
+	pay := func(key string) error {
+		_, err := persist.Fire(context.Background(), store, key, machine, "pay", func(tx *sql.Tx) command {
+			return command{tx: tx, orderID: key}
+		})
+		return err
+	}
+	if err := pay("order-1"); err != nil {
+		t.Fatal(err)
+	}
+	// The Machine refuses a second payment for an already paid order.
+	if err := pay("order-1"); !errors.Is(err, statemachine.ErrNotPermitted) {
+		t.Fatalf("repeat payment = %v", err)
+	}
+	// The second order can accept Pay, but this ID belongs to the first.
+	err := pay("order-2")
+	var conflict *sqlite.Error
+	if !errors.As(err, &conflict) || conflict.Code()&0xff != sqlitecode.SQLITE_CONSTRAINT {
+		t.Fatalf("command ID reuse = %v, want a constraint error", err)
+	}
+	assertDatabase(t, db, "paid", 1, 1)
+	var state, owner string
+	var version int
+	if err := db.QueryRow("SELECT state,version FROM aggregates WHERE id='order-2'").Scan(&state, &version); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT aggregate_id FROM outbox WHERE command_id='command-1'").Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if state != "pending" || version != 0 || owner != "order-1" {
+		t.Fatalf("second order = (%s, %d), outbox belongs to %s", state, version, owner)
+	}
+}
+
+func TestMissingEffectDataPreservesAggregateIdentity(t *testing.T) {
+	db := openDatabase(t)
+	store := applicationStore(db)
+	_, err := store.Update(context.Background(), "order-1", func(ctx context.Context, from string, tx *sql.Tx) (string, error) {
+		var command string
+		err := tx.QueryRowContext(ctx, "SELECT command_id FROM outbox WHERE command_id='missing'").Scan(&command)
+		return from, err
+	})
+	if !errors.Is(err, sql.ErrNoRows) || errors.Is(err, persist.ErrNotFound) {
+		t.Fatalf("related lookup = %v, want only the underlying query error", err)
+	}
+	assertDatabase(t, db, "pending", 0, 0)
 }
 
 // The database commit here is real; the lost response is deliberately injected
@@ -210,8 +281,7 @@ func TestPostCommitErrorDoesNotProveRollback(t *testing.T) {
 	m := statemachine.MustCompile([]statemachine.Transition[string, string, *sql.Tx]{{
 		From: "pending", Event: "pay", To: "paid",
 		Do: func(ctx context.Context, tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, "INSERT INTO outbox VALUES ('command-1', 'order-1', 'order.paid')")
-			return err
+			return insertPayment(ctx, tx, "order-1", "command-1")
 		},
 	}})
 	result, err := persist.Step(context.Background(), store, "order-1", m, "pay", func(tx *sql.Tx) *sql.Tx { return tx })
@@ -244,8 +314,7 @@ func TestConcurrentTransactionsNeverRetryEffects(t *testing.T) {
 				case <-ctx.Done():
 					return from, ctx.Err()
 				}
-				_, err := tx.ExecContext(ctx, "INSERT INTO outbox VALUES (?, 'order-1', 'order.paid')", id)
-				return "paid", err
+				return "paid", insertPayment(ctx, tx, "order-1", id)
 			})
 			results <- err
 		})
@@ -275,4 +344,44 @@ func TestConcurrentTransactionsNeverRetryEffects(t *testing.T) {
 		t.Fatalf("commits=%d conflicts=%d callback calls=%d", commits, conflicts, calls.Load())
 	}
 	assertDatabase(t, db, "paid", 1, 1)
+}
+
+// A trigger changes the version after the load, inside the same transaction.
+// Unlike WAL contention this reaches the conditional update deterministically.
+func TestVersionMismatchRollsBackOutbox(t *testing.T) {
+	db := openDatabase(t)
+	if _, err := db.Exec(`CREATE TRIGGER bump_version AFTER INSERT ON outbox
+        BEGIN
+            UPDATE aggregates SET version = version + 1 WHERE id = NEW.aggregate_id;
+        END`); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	_, err := applicationStore(db).Update(context.Background(), "order-1", func(ctx context.Context, _ string, tx *sql.Tx) (string, error) {
+		calls++
+		return "paid", insertPayment(ctx, tx, "order-1", "command-1")
+	})
+	if !errors.Is(err, persist.ErrConflict) || calls != 1 {
+		t.Errorf("calls=%d, err=%v, want one call and ErrConflict", calls, err)
+	}
+	assertDatabase(t, db, "pending", 0, 0)
+}
+
+func TestSkippedOutboxInsertRefusesPayment(t *testing.T) {
+	db := openDatabase(t)
+	// SQLite accepts the statement and reports zero affected rows.
+	if _, err := db.Exec("CREATE TRIGGER skip_event BEFORE INSERT ON outbox BEGIN SELECT RAISE(IGNORE); END"); err != nil {
+		t.Fatal(err)
+	}
+	m := statemachine.MustCompile([]statemachine.Transition[string, string, *sql.Tx]{{
+		From: "pending", Event: "pay", To: "paid",
+		Do: func(ctx context.Context, tx *sql.Tx) error {
+			return insertPayment(ctx, tx, "order-1", "command-1")
+		},
+	}})
+	result, err := persist.Step(t.Context(), applicationStore(db), "order-1", m, "pay", func(tx *sql.Tx) *sql.Tx { return tx })
+	if err == nil || result.Confirmed || result.TransitionError == nil || result.To != "pending" {
+		t.Fatalf("skipped insert = %+v, %v", result, err)
+	}
+	assertDatabase(t, db, "pending", 0, 0)
 }

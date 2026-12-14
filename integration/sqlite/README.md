@@ -10,7 +10,13 @@ go -C integration/sqlite test -race ./...
 
 The tests cover the reusable `persist/persisttest` adapter contract suite,
 state/outbox atomic commit, rollback on effect error, panic and cancellation,
-stable outbox command identities, and competing WAL transactions. SQLite can
+stable outbox command identities, and competing WAL transactions. A repeated
+payment on an already paid order is refused. Reusing its command ID on a
+different order fails the unique constraint and rolls back the second order.
+The effect checks that the insert wrote exactly one row. An ignored insert
+refuses payment. A trigger that changes the revision inside the transaction
+tests the conditional update directly, independently of lock contention.
+Only a missing aggregate maps to `persist.ErrNotFound`. SQLite can
 report a stale write transaction as `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT`; the
 sample maps those to `persist.ErrConflict` and never retries the callback.
 Another test injects a response error after a real local commit, demonstrating
