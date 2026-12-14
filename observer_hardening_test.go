@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/open-ships/statemachine"
@@ -263,4 +264,23 @@ func TestTimeoutObserverBoundsContainedReporter(t *testing.T) {
 	if state, err := instance.Fire(context.Background(), obsGo, 0); state != obsRunning || !errors.Is(err, statemachine.ErrObserverTimeout) {
 		t.Fatalf("Fire with blocked reporter = %v, %v", state, err)
 	}
+}
+
+type delayedDeadlineContext struct{ context.Context }
+
+func (delayedDeadlineContext) Deadline() (time.Time, bool) {
+	// Model preemption while deriving the observer context.
+	time.Sleep(2 * time.Second)
+	return time.Time{}, false
+}
+
+func TestObserverDeadlineIncludesContextSetup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		observer := statemachine.TimeoutObserver(func(context.Context, statemachine.Observation[obsState, obsEvent], int) {}, time.Second)
+		instance := statemachine.NewInstanceWithObservers(observerTable(), obsIdle, observer)
+		state, err := instance.Fire(delayedDeadlineContext{t.Context()}, obsGo, 0)
+		if state != obsRunning || !errors.Is(err, statemachine.ErrObserverTimeout) || !errors.Is(err, statemachine.ErrObserverFailed) {
+			t.Fatalf("Fire = %v, %v", state, err)
+		}
+	})
 }

@@ -121,18 +121,37 @@ func Timeout[O, T any, F ~func(context.Context, O, T)](observer F, timeout time.
 		return nil
 	}
 	return func(ctx context.Context, observation O, data T) {
-		ctx, cancel := context.WithTimeout(ctx, timeout)
+		deadline := time.Now().Add(timeout)
+		ctx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
-		done := Start(func() { observer(ctx, observation, data) })
-		timer := time.NewTimer(timeout)
+		// The parent can be cancelled earlier. Its Done channel therefore
+		// cannot serve as the timer for this delivery.
+		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
+		var completedAt time.Time
+		done := Start(func() {
+			defer func() { completedAt = time.Now() }()
+			observer(ctx, observation, data)
+		})
+		var failure *Failure
 		select {
-		case failure := <-done:
-			if err := failureError(0, sequence(observation), failure); err != nil {
-				panic(err)
-			}
+		case failure = <-done:
 		case <-timer.C:
-			panic(fmt.Errorf("%w after %v", ErrTimeout, timeout))
+			// Both may be ready if the waiter was descheduled. Prefer a
+			// published outcome so an on-time return or a panic survives.
+			select {
+			case failure = <-done:
+			default:
+				panic(fmt.Errorf("%w after %v", ErrTimeout, timeout))
+			}
+		}
+		// The receive from done publishes completedAt, including on Goexit.
+		err := failureError(0, sequence(observation), failure)
+		if !completedAt.Before(deadline) {
+			err = errors.Join(err, fmt.Errorf("%w after %v", ErrTimeout, timeout))
+		}
+		if err != nil {
+			panic(err)
 		}
 	}
 }
