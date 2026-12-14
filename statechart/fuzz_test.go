@@ -404,6 +404,7 @@ func FuzzStatechartFire(f *testing.F) {
 			t.Fatalf("valid-by-construction definition rejected: %v\n%+v", err, definition)
 		}
 
+		assertModelEvents(t, model, chart)
 		var observations []statechart.Observation[scState, scEvent]
 		instance, err := chart.NewWithObservers(0, func(
 			_ context.Context, observation statechart.Observation[scState, scEvent], _ *[]lifecycleStep,
