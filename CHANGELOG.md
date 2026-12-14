@@ -1,6 +1,37 @@
 # Changelog
 
-## Unreleased
+## 1.4.3
+
+Upgrades from 1.4.0 through 1.4.2 keep the same Go import path and Snapshot
+schema. Use `errors.Is` for `ErrInvalidSnapshot` and `ErrNilMachine` because
+their messages now cover more validation failures.
+
+- Enforce the Supervisor's stored Operation deadline before dispatch and
+  before every successful decision, including guard refusal and recovery.
+  Preserve completed check failures and distinguish caller cancellation
+  from the current Operation's timer.
+- Separate Journal preparation from possible dispatch. Failed preparation
+  cannot authorize Adopt. Zero timestamps preserve in-doubt identity across
+  repeated restores. Reject contradictory clean Snapshots and uncompiled
+  strict Machines. The Snapshot schema remains version 2.
+- Keep Journal failures visible until a successful save covers the affected
+  decision. Count late delivery and empty error messages as failures. Keep
+  Issue evidence in Trip, Verify and late callback records. Retain the
+  newest records in causal order with constant-time in-order eviction.
+- Measure Observer delivery against one deadline, including context setup.
+  A late return reports a timeout even if notification was delayed. The
+  committed state stands.
+- Close Store callback admission when Update returns. Report unfinished
+  work with `ErrStepIncomplete` and prevent a retained callback from
+  starting a new step. In the SQL examples, require exactly one outbox row
+  and map missing aggregates separately from missing effect data.
+- Link inherited Statechart handlers at compilation so enumeration visits
+  the lineage once. Preserve Guard order and the caller's event value.
+- Exercise the stable public API from a separate consumer module, run the
+  README programs in tests, and strengthen queued, retention and SQL
+  regressions. No exported API or library dependency changes.
+
+## 1.4.2
 
 - Keep verification-expiry publication owned through Journal and Recorder
   delivery whether Verify or a timer detects the deadline. Recovery and
@@ -15,6 +46,11 @@
   independent cursors, and explicit synchronous cancellation outcomes.
 - Scan the separate SQLite integration module, including test dependencies,
   for known vulnerabilities in the full local and CI checks.
+
+## 1.4.1
+
+- Use the shared CI toolset for source checks and fuzzing. Keep pinned
+  tool versions for local runs and align the release workflow pin.
 
 ## 1.4.0 — first stable release
 
@@ -72,8 +108,8 @@ are provided for prerelease interfaces or snapshots.
   allocation data instead of ten-iteration smoke timings.
 - Pin the reviewed shared release workflow by commit and align provenance
   documentation with annotated tags, checksums, and artifact attestations.
-  `VERSION` selects 1.4.0 as the next release baseline; later stable releases
-  follow the compatibility policy in `CONTRIBUTING.md`.
+  `VERSION` selected 1.4.0 as the first stable release baseline. Later
+  releases follow the compatibility policy in `CONTRIBUTING.md`.
 
 ## 1.3.2 — prerelease
 

@@ -28,9 +28,31 @@ An external transition is split deliberately:
 
 ## Timeouts and trips
 
-Every Supervisor has finite operation and verification limits. Expiration during pending execution cancels its callback context, latches a Fault, and prevents that operation's logical commit. Journal and Recorder delivery timeouts have separate semantics: they expose delivery failure and cannot undo an already committed outcome. Go cannot forcibly terminate a callback that ignores cancellation. Such a callback can continue after the caller receives a timeout; `Status.CallbackRunning`, `JournalRunning`, and `RecorderRunning` expose live callbacks, and recovery remains blocked until their ownership ends. Verification expiry reserves its complete publication lifetime whether a timer or Verify detects the deadline, and both paths preserve the original Change and known Issue completion. Recovery and adjudication remain excluded between the decision and delivery callbacks as well as while callbacks run.
+`OperationTimeout` covers Start, Issue, Verify, Recover and Adjudicate individually.
+The Supervisor checks the stored monotonic deadline before admitting each
+callback, including after Journal preparation, and again under the lock before
+publishing a successful decision. Equality counts as expiry. A late timer
+cannot authorize a late commit or clear the original Fault during recovery.
+A completed mandatory failure remains visible alongside a simultaneous timeout.
 
-`Supervisor.Trip` prevents the active operation's later logical commit and cancels its callback context. It is a supervisory inhibition mechanism, not emergency-stop preemption. The fault latches before Trip returns, but the return itself includes bounded record and journal-closure delivery. Within one Supervisor, each adapter admits one delivery at a time; a busy adapter fails fast, and its prior callback retains ownership until it ends. An emergency event must not depend on acquiring the Supervisor lock, entering an event queue, waiting for application callbacks, or Trip's return latency.
+`VerificationTimeout` separately limits admission of Verify after Issue.
+An admitted Verify has its own Operation budget. Synchronous and timer-driven
+expiry both retain the original Change and known Issue completion. They block
+recovery and adjudication through publication and any outstanding callbacks.
+
+A deadline check cannot preempt a goroutine between admission and application
+code. Timers wake blocked waits. A callback that ignores cancellation can
+continue after the caller receives a timeout. Inspect `Status.CallbackRunning`,
+`JournalRunning`, `RecorderRunning` and `ReportingRunning`. An Operation stays
+live until the public call and all of its callbacks have finished.
+
+`Supervisor.Trip` prevents a later commit by the active Operation and cancels
+its callback context. It latches the Fault before reporting. Its return can
+include three separate `RecorderTimeout` waits if a Journal closure fails and
+both the failure and Trip records need delivery. This is a software budget.
+Scheduling and lock acquisition can delay return further. Never depend on Trip
+returning, acquiring the Supervisor lock, entering an event queue or waiting
+for application callbacks for emergency response.
 
 ## Mandatory checks and Guards
 
@@ -40,7 +62,9 @@ Supervisor Preconditions, transition Preconditions, Invariants, Verify, Postcond
 
 ## Startup, persistence, and recovery
 
-A new Supervisor or a clean restoration starts stopped. An in-doubt or faulted restoration starts Faulted and requires Recover or Adjudicate. `Start` runs every Reconciler before a stopped Supervisor accepts an Attempt. Restoration validates the definition ID and declared state, but the application must reconcile that logical Snapshot with controller, brake, sensor, calibration, firmware, and durable state.
+Construct a Supervisor with a compiled strict Machine. Constructors reject a
+nil or zero Machine with `ErrNilMachine`. A new Supervisor or a clean
+restoration starts stopped. An in-doubt or faulted restoration starts Faulted and requires Recover or Adjudicate. `Start` runs every Reconciler before a stopped Supervisor accepts an Attempt. Restoration validates the definition ID and declared state, but the application must reconcile that logical Snapshot with controller, brake, sensor, calibration, firmware, and durable state.
 
 Recovery preserves the first Fault until all Reconcile checks pass. It is rejected while the prior Operation call or any callback it started remains live. A successful recovery clears the software latch without resetting lifecycle history; ordinary bounded retention still applies. Recovery does not reset an independent safety controller or authorize motion.
 
@@ -48,9 +72,44 @@ Recovery preserves the first Fault until all Reconcile checks pass. It is reject
 
 Snapshots carry schema version 2, an Execution ID for the lineage, the current random Incarnation ID, a saved Restarts count, Attempt and Record high-water marks, the original in-doubt Change and its timing, and fault metadata. Attempt identity is (ExecutionID, IncarnationID, Sequence); Record identity is (ExecutionID, IncarnationID, Seq). Construction and restoration generate fresh incarnation identities. Pending.Attempt and Fault.Change retain the original external command's incarnation, which may differ from the restored Supervisor's current incarnation. Random incarnation identity prevents reuse after unsaved counter updates, but is not a monotonic fence or proof of exclusive ownership.
 
-An in-doubt Snapshot restores Faulted and requires Recover or Adjudicate; the library never replays it. Machines with external Issue actions require a durable Journal by default; Options.Unjournaled is the explicit waiver for tests and non-hazardous work. Successful preparation occurs before application Issue. Closure delivery follows startup, accepted refusals, commits, fresh faults, and recovery. A failed or skipped closure may leave a clean or in-doubt Snapshot: inspect delivery health and reconcile on every startup. Old writes cannot overlap a later preparation within the same Supervisor, but external writer authority and controller idempotency remain application responsibilities. Snapshot validation cannot detect rollback; compare its counters against an independent durable authority. Do not use random IncarnationID as that authority.
+External Issue actions require a Journal by default. `Options.Unjournaled`
+explicitly waives that requirement for tests and non-hazardous work.
+Preparation saves the intended Change before dispatch. If preparation fails
+or the Operation expires before dispatch, the live Supervisor refuses Adopt.
+A saved preparation recovered after a crash is different. Issue may have
+started after that write. Restore preserves `Pending` through repeated
+restarts and requires explicit reconciliation. It never replays the command.
+`IssuedAt` records preparation time and can be zero. Never infer dispatch,
+completion or permission to retry from that timestamp.
+
+Restore rejects fault phase or cause metadata without the Faulted marker,
+and rejects uncertainty without either a Fault or a pending Change.
+Validation cannot establish freshness. Compare counters against an independent
+durable authority. A random Incarnation ID cannot serve as that authority.
+
+Closure delivery follows startup, accepted refusals, commits, fresh faults
+and recovery. A failed or skipped closure may leave a clean or in-doubt saved
+Snapshot. Inspect delivery health and reconcile on every startup. A successful
+write clears `Status.JournalError` only if the saved Snapshot covers the
+affected decision. After Record sequence exhaustion, an unsequenced failure
+stays visible. A single Supervisor serializes Journal writes. Applications
+must still provide external writer authority and controller idempotency.
 
 Use a stable Definition ID tied to the deployed transition definition and application build. Definition changes require an explicit Snapshot migration and renewed validation. Do not silently restore a Snapshot under different behavior.
+
+## Store callbacks and retries
+
+A Store must join its one callback before returning from Update. A retained
+callback invoked after the update closes fails with `persist.ErrStoreContract`.
+An unfinished step yields `persist.ErrStepIncomplete` and cannot be confirmed.
+An execution already admitted may continue, including reaching Do after a
+running Guard returns. A broken adapter can still commit or release resources
+too early. Check the adapter with the actual database and driver.
+
+Require the state change and exactly one outbox write in the same transaction.
+An ignored insert or a command ID collision must abort the sample payment.
+After an ambiguous commit, reload state and verify the command's identity,
+order, event and payload before considering a retry.
 
 ## Authority, fencing, and composition
 
@@ -61,6 +120,15 @@ A deployed system must provide stable vessel/aggregate/actuator identity, an ext
 ## Records and observer failures
 
 Configure a Supervisor Recorder for durable Lifecycle Records. Record identity (ExecutionID, IncarnationID, Seq) is assigned atomically with the state decision it describes, so Seq order is causal order and restored executions never reuse identity; wall-clock timestamps are correlation evidence only. The in-process history includes asynchronous verification expiry, Trip, Recover, Adjudicate, journal-closure failures, and secondary causes, and is bounded by `Limits.MaxRecords` with evictions counted in `Status.RecordsDropped`. `Status.RecorderError`, `Status.RecorderFailures`, and `Status.JournalError` make delivery failures visible. Recorder and Journal timeouts bound waiting; their callbacks retain ownership until they end. At most one abandoned callback per sink can remain blocked in a Supervisor. Busy delivery is recorded as a failure without a queue or automatic retry. History keeps the highest Seq values despite reordered publication; exhausted counters stop recording instead of wrapping.
+
+Recorder and Journal closure delivery use their own per-call deadlines.
+Finishing at or beyond that deadline is a delivery failure even when timer
+notification is delayed. A delivery failure cannot reverse the decision.
+
+`TimeoutObserver` measures from context setup through callback completion.
+Earlier parent cancellation remains visible to the callback and does not
+by itself report a delivery timeout. Timed-out observers can overlap later
+deliveries and must protect shared mutable data.
 
 Instance, Runtime, and Statechart Observer panic or runtime.Goexit failures are contained, retain their original stack, and are returned as errors matching `statemachine.ErrObserverFailed` after the state change commits. Callers must inspect that error and alert or persist it; the committed state remains authoritative. If a later queued callback calls runtime.Goexit, Fire joins ErrExecutionStopped with the earlier committed Steps' observer failures, including their causes and stacks.
 
