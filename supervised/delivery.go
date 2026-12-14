@@ -2,23 +2,15 @@ package supervised
 
 import (
 	"context"
+	"errors"
 	"runtime/debug"
+	"time"
 )
 
 // deliveryGate admits at most one adapter callback, without a waiting queue.
 // The callback owns its lease until it stops, including after a caller timeout.
 // Access to busy is protected by the owning Supervisor's mu.
 type deliveryGate struct{ busy bool }
-
-func (s *Supervisor[S, E, T]) callbackReturnedLocked(op *activeOperation[S, E]) {
-	if op == nil {
-		return
-	}
-	op.callbacks--
-	if s.operation == op && op.returned && op.callbacks == 0 {
-		s.operation = nil
-	}
-}
 
 func (s *Supervisor[S, E, T]) reportingReturned() {
 	s.mu.Lock()
@@ -46,14 +38,25 @@ func (s *Supervisor[S, E, T]) finalize(kind RecordKind, result Result[S, E]) Res
 // explicit delivery failure; the decision and its in-memory Record stand.
 // Adapter ownership and health last until the goroutine actually finishes.
 func (s *Supervisor[S, E, T]) deliverAdapter(
-	ctx context.Context,
 	gate *deliveryGate,
 	op *activeOperation[S, E],
-	journal bool,
+	preparing bool,
 	callback func(context.Context) error,
 ) error {
-	if err := ctx.Err(); err != nil {
-		return contextFailure(ctx, err)
+	var ctx context.Context
+	var deadline time.Time
+	if preparing {
+		ctx = op.ctx
+	} else {
+		// Publication runs on a separate wall/monotonic clock budget.
+		// A completed Operation's context is already cancelled.
+		var cancel context.CancelFunc
+		deadline = time.Now().Add(s.recorderTimeout)
+		ctx, cancel = context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+	}
+	if err := op.contextError(ctx); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	if gate.busy {
@@ -63,11 +66,6 @@ func (s *Supervisor[S, E, T]) deliverAdapter(
 	gate.busy = true
 	if op != nil {
 		op.callbacks++
-	}
-	if journal {
-		s.journalRunning = true
-	} else {
-		s.recorderRunning = true
 	}
 	s.mu.Unlock()
 	done := make(chan error, 1)
@@ -82,22 +80,22 @@ func (s *Supervisor[S, E, T]) deliverAdapter(
 					failure = ErrExecutionStopped
 				}
 			}
+			if !preparing {
+				failure = deliveryOutcome(failure, time.Now(), deadline)
+			}
 			s.mu.Lock()
 			s.callbackReturnedLocked(op)
-			if journal {
-				s.journalRunning = false
-			} else {
-				s.recorderRunning = false
-			}
 			// Release under mu so admission cannot observe healthy state while
 			// the previous callback still owns its gate.
 			gate.busy = false
-			s.mu.Unlock()
 			done <- failure
+			s.mu.Unlock()
 		}()
-		if err := ctx.Err(); err != nil {
-			failure = contextFailure(ctx, err)
-		} else {
+		failure = op.contextError(ctx)
+		if !preparing {
+			failure = deliveryOutcome(failure, time.Now(), deadline)
+		}
+		if failure == nil {
 			failure = captureErrorText(callback(ctx))
 		}
 		returned = true
@@ -110,7 +108,26 @@ func (s *Supervisor[S, E, T]) deliverAdapter(
 		case failure := <-done:
 			return failure
 		default:
-			return contextFailure(ctx, ctx.Err())
+			return op.contextError(ctx)
 		}
 	}
+}
+
+// A late notification must not turn an over-budget delivery into a success.
+// Preserve any application failure that finished at the same boundary.
+func deliveryOutcome(failure error, completedAt, deadline time.Time) error {
+	if completedAt.Before(deadline) || failure == context.DeadlineExceeded {
+		return failure
+	}
+	if failure == nil {
+		return context.DeadlineExceeded
+	}
+	return errors.Join(failure, context.DeadlineExceeded)
+}
+
+func deliveryErrorText(err error) string {
+	if message := safeErrorText(err); message != "" {
+		return message
+	}
+	return "supervised: adapter returned an empty error message"
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"slices"
 	"time"
 )
 
@@ -122,8 +121,9 @@ type Recorder[S, E comparable] func(context.Context, Record[S, E]) error
 // Saves must be idempotent. One callback may run at a time, including after a
 // timeout; busy delivery fails immediately. Failed preparation refuses Issue
 // and latches a Fault. Failed or skipped closure preserves the decided outcome
-// and is exposed through Status.JournalError and RecordJournalError. The
-// latest durable snapshot can be clean or in doubt: startup reconciliation is
+// and is exposed through Status.JournalError and RecordJournalError. A
+// successful save only clears a failure when its Snapshot covers the affected
+// decision. The latest durable snapshot can be clean or in doubt. Reconciliation is
 // always required. There is no automatic retry and no cross-process fencing.
 type Journal[S, E comparable] func(context.Context, Snapshot[S, E]) error
 
@@ -133,8 +133,8 @@ type Options[S, E comparable] struct {
 	Limits Limits
 	Clock  Clock
 	// Recorder receives every lifecycle Record. RecorderTimeout bounds each
-	// delivery and each Journal closure write; zero means
-	// Limits.OperationTimeout.
+	// delivery and each Journal closure write. A return at or after the
+	// deadline fails delivery. Zero selects Limits.OperationTimeout.
 	Recorder        Recorder[S, E]
 	RecorderTimeout time.Duration
 	Journal         Journal[S, E]
@@ -154,42 +154,15 @@ type Options[S, E comparable] struct {
 // stampLocked assigns the next causal record identity. It must be called with
 // s.mu held, at the instant the outcome it describes takes effect.
 func (s *Supervisor[S, E, T]) stampLocked() recordStamp {
+	return s.stampAtLocked(s.clock.Now())
+}
+
+func (s *Supervisor[S, E, T]) stampAtLocked(now time.Time) recordStamp {
 	if s.nextRecord == math.MaxUint64 {
 		return recordStamp{exhausted: true}
 	}
 	s.nextRecord++
-	return recordStamp{seq: s.nextRecord, at: s.clock.Now(), mode: s.mode, ok: true}
-}
-
-// appendRecordLocked retains the newest causal identities even when an older
-// decision reaches publication late. It is called with s.mu held.
-func (s *Supervisor[S, E, T]) appendRecordLocked(record Record[S, E]) {
-	index, exists := slices.BinarySearchFunc(s.records, record.Seq, func(r Record[S, E], seq uint64) int {
-		if r.Seq < seq {
-			return -1
-		}
-		if r.Seq > seq {
-			return 1
-		}
-		return 0
-	})
-	if exists {
-		return
-	}
-	if len(s.records) == s.maxRecords {
-		if s.droppedRecords < math.MaxUint64 {
-			s.droppedRecords++
-		}
-		if index == 0 {
-			return
-		}
-		copy(s.records, s.records[1:])
-		s.records = s.records[:len(s.records)-1]
-		index--
-	}
-	s.records = append(s.records, Record[S, E]{})
-	copy(s.records[index+1:], s.records[index:])
-	s.records[index] = record
+	return recordStamp{seq: s.nextRecord, at: now, mode: s.mode, ok: true}
 }
 
 func (s *Supervisor[S, E, T]) recordResult(kind RecordKind, result Result[S, E]) {
@@ -204,9 +177,7 @@ func (s *Supervisor[S, E, T]) recordResult(kind RecordKind, result Result[S, E])
 		stamp = s.stampLocked()
 	}
 	if stamp.exhausted {
-		if s.droppedRecords < math.MaxUint64 {
-			s.droppedRecords++
-		}
+		s.history.drop()
 		s.mu.Unlock()
 		return
 	}
@@ -223,18 +194,17 @@ func (s *Supervisor[S, E, T]) recordResult(kind RecordKind, result Result[S, E])
 		OperationStartedAt: result.StartedAt, OperationCompletedAt: result.CompletedAt,
 		CauseText: causeText,
 	}
-	s.appendRecordLocked(record)
+	s.history.add(record)
 	recorder := s.recorder
-	timeout := s.recorderTimeout
 	s.mu.Unlock()
 	if recorder == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	failure := s.deliverAdapter(ctx, &s.recorderGate, result.owner, false, func(ctx context.Context) error { return recorder(ctx, record) })
+	failure := s.deliverAdapter(&s.recorderGate, result.owner, false, func(ctx context.Context) error {
+		return recorder(ctx, record)
+	})
 	if failure != nil {
-		message := safeErrorText(failure)
+		message := deliveryErrorText(failure)
 		s.mu.Lock()
 		s.recorderError = message
 		if s.recorderFailures < math.MaxUint64 {
@@ -249,5 +219,5 @@ func (s *Supervisor[S, E, T]) recordResult(kind RecordKind, result Result[S, E])
 func (s *Supervisor[S, E, T]) Records() []Record[S, E] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Clone(s.records)
+	return s.history.snapshot()
 }

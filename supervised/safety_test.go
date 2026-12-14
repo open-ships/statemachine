@@ -265,6 +265,13 @@ func TestJournalFailureAndPanicPreventExternalIssue(t *testing.T) {
 				(test.want != nil && !errors.Is(err, test.want)) {
 				t.Fatalf("Issue = %+v, %v; calls %d", result, err, issueCalls)
 			}
+			if snap := supervisor.Snapshot(); snap.InDoubt || snap.Pending != nil || snap.Uncertain {
+				t.Fatalf("rejected preparation became dispatch evidence: %+v", snap)
+			}
+			adopted, adoptErr := supervisor.Adjudicate(t.Context(), Decision[testState]{Outcome: AdjudicateAdopt}, &testData{})
+			if !errors.Is(adoptErr, ErrInvalidDecision) || adopted.Committed || supervisor.Snapshot().Revision != 0 {
+				t.Fatalf("adopted a rejected preparation: %+v, %v", adopted, adoptErr)
+			}
 			if test.name == "panic" {
 				var panicError *PanicError
 				if !errors.As(err, &panicError) || panicError.Stack == "" {

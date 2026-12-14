@@ -13,3 +13,30 @@ For selected Attempts and their Verify or Adopt outcomes, Result.Change, Record.
 Application error formatting is also application code. Callback error text is captured within the owned callback budget; later record and fault construction does not invoke arbitrary Error or String methods under the state lock. Raw custom Trip errors retain their original cause and use a type description for stored text.
 
 The Machine, Instance, Runtime, Store, Statechart, and Supervisor remain distinct domain modules. Shared observer containment and statechart hierarchy internals deepen those modules without unifying their different commit semantics.
+
+## Deadline and evidence rules
+
+A timer notification can arrive after its deadline. Each Operation therefore
+checks its own monotonic deadline before callback dispatch and again under
+the decision lock. A private cancellation identity distinguishes its timer
+from upstream errors without calling application error methods. Timer
+cancellation continues to wake blocked waiters. Failed reconciliation keeps
+the original Fault and returns the new failure alongside it.
+
+Preparation, possible dispatch and known Issue completion are distinct facts.
+The in-process Operation records progress explicitly. A failed preparation
+cannot authorize Adopt. A saved intent can be the last write before a crash
+after dispatch, so Restore conservatively preserves pending identity and
+requires reconciliation. Zero time is valid Clock output. Snapshot version 2
+already carries the necessary evidence. Contradictory clean fault markers
+are rejected.
+
+A successful Journal save acknowledges the decisions covered by the captured
+Snapshot's Record high-water mark. A prior successful save cannot erase a
+later failure. If sequence exhaustion prevents assigning a decision an
+identity, failed closure remains visible. A late Recorder or Journal closure
+return fails delivery independently of timer dispatch.
+
+A bounded ring retains in-order records in constant time once full. A delayed
+record is inserted by Seq only if it belongs among the newest retained
+decisions. Readers receive a chronological copy.

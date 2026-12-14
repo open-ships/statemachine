@@ -11,7 +11,7 @@ import (
 // state, event, and stable transition identifiers. Callback behavior is not
 // serializable and therefore is not represented.
 func (m *Machine[S, E, T]) WriteDOT(writer io.Writer) error {
-	if m == nil {
+	if !m.compiled() {
 		return ErrNilMachine
 	}
 	if writer == nil {

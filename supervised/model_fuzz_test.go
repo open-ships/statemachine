@@ -345,7 +345,7 @@ func FuzzSupervisorModel(f *testing.F) {
 					decision.Outcome = AdjudicateOverride
 					decision.State = testOther // undeclared
 				}
-				fault := supervisor.Status().Fault
+				pending := supervisor.Snapshot().Pending
 				result, err := supervisor.Adjudicate(ctx, decision, io)
 				switch {
 				case model.mode != ModeFaulted:
@@ -359,8 +359,7 @@ func FuzzSupervisorModel(f *testing.F) {
 					if !errors.Is(err, ErrInvalidDecision) {
 						t.Fatalf("undeclared override = %v", err)
 					}
-				case decision.Outcome == AdjudicateAdopt &&
-					(fault == nil || fault.TransitionID == "" || fault.IssuedAt.IsZero()):
+				case decision.Outcome == AdjudicateAdopt && pending == nil:
 					if !errors.Is(err, ErrInvalidDecision) {
 						t.Fatalf("adopt without in-doubt change = %v", err)
 					}
@@ -376,7 +375,7 @@ func FuzzSupervisorModel(f *testing.F) {
 					target := model.state
 					switch decision.Outcome {
 					case AdjudicateAdopt:
-						target = fault.To
+						target = pending.To
 					case AdjudicateOverride:
 						target = decision.State
 					}
@@ -609,9 +608,9 @@ func FuzzSupervisorRestartModel(f *testing.F) {
 				io.reconcileErr = errFuzzReconcile
 			}
 			if status.Mode == ModeFaulted {
-				fault := status.Fault
+				pending := status.Snapshot.Pending
 				decision := Decision[testState]{Outcome: AdjudicateRetain, Evidence: "fuzz restart"}
-				if behavior%2 == 1 && fault != nil && fault.TransitionID != "" && !fault.IssuedAt.IsZero() {
+				if behavior%2 == 1 && pending != nil {
 					decision.Outcome = AdjudicateAdopt
 				}
 				result, err := restored.Adjudicate(ctx, decision, io)
@@ -623,7 +622,7 @@ func FuzzSupervisorRestartModel(f *testing.F) {
 					if err != nil || result.Evidence != "fuzz restart" {
 						t.Fatalf("adjudicate after restart = %+v, %v", result, err)
 					}
-					if decision.Outcome == AdjudicateAdopt && restored.Snapshot().State != fault.To {
+					if decision.Outcome == AdjudicateAdopt && restored.Snapshot().State != pending.To {
 						t.Fatalf("adopt did not commit destination: %+v", restored.Snapshot())
 					}
 				}
@@ -836,7 +835,7 @@ func FuzzSnapshotRestore(f *testing.F) {
 				TransitionID: "start", To: testRunning, IssuedAt: snapshot.RecordedAt,
 			}
 		}
-		switch mutation % 10 {
+		switch mutation % 12 {
 		case 1:
 			snapshot.Version = SnapshotVersion + 1
 		case 2:
@@ -861,6 +860,13 @@ func FuzzSnapshotRestore(f *testing.F) {
 			if snapshot.Pending != nil {
 				snapshot.Pending.Attempt.IncarnationID = ""
 			}
+		case 10:
+			if snapshot.Pending != nil {
+				snapshot.Pending.IssuedAt = time.Time{}
+			}
+		case 11:
+			snapshot.Faulted = false
+			snapshot.FaultPhase = PhaseTrip
 		}
 
 		audit := &restartAudit{}
@@ -880,6 +886,13 @@ func FuzzSnapshotRestore(f *testing.F) {
 			t.Fatalf("undocumented restore error: %v", err)
 		}
 		roundTrip := restored.Snapshot()
+		if !snapshot.Faulted && snapshot.FaultPhase != PhaseNone {
+			t.Fatal("restored a contradictory fault marker")
+		}
+		if roundTrip.InDoubt != snapshot.InDoubt || snapshot.Pending != nil &&
+			(roundTrip.Pending == nil || *roundTrip.Pending != *snapshot.Pending) {
+			t.Fatalf("restore changed pending evidence: %+v vs %+v", roundTrip, snapshot)
+		}
 		if roundTrip.ExecutionID != snapshot.ExecutionID || roundTrip.State != snapshot.State ||
 			roundTrip.Revision != snapshot.Revision || roundTrip.Attempt != snapshot.Attempt ||
 			roundTrip.Restarts != snapshot.Restarts+1 || roundTrip.Records != snapshot.Records ||
@@ -1101,7 +1114,7 @@ func FuzzRecorderJournalFaultInjection(f *testing.F) {
 		for range 4 {
 			issued, err := supervisor.Issue(ctx, testStart, &fuzzIO{})
 			if err != nil {
-				if issued.Faulted && errors.Is(err, ErrJournal) && issued.IssueCompleted {
+				if issued.Faulted && errors.Is(err, ErrJournal) && (issued.IssueCompleted || supervisor.Snapshot().InDoubt) {
 					// A failed durable preparation must have refused the Issue.
 					t.Fatalf("issue completed after failed prepare: %+v", issued)
 				}

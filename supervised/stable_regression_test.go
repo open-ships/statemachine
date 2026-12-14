@@ -318,26 +318,26 @@ func TestStableRecorderCanTripWithoutWaitingOnItself(t *testing.T) {
 	stableWaitIdle(t, supervisor)
 }
 
-type stableDelayedError struct {
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
-
-func (e *stableDelayedError) Error() string {
-	e.once.Do(func() { close(e.entered) })
-	<-e.release
-	return "delayed refusal formatting"
-}
-
 func TestStableRetentionKeepsNewestCausalRecordsWhenPublicationIsLate(t *testing.T) {
-	failure := &stableDelayedError{entered: make(chan struct{}), release: make(chan struct{})}
+	entered, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
-	t.Cleanup(func() { releaseOnce.Do(func() { close(failure.release) }) })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	definition := validDefinition()
-	definition.Transitions[0].Guard = func(context.Context, Change[testState, testEvent], *testData) error { return failure }
+	definition.Transitions[0].Guard = func(context.Context, Change[testState, testEvent], *testData) error {
+		return errors.New("declined")
+	}
 	supervisor, err := NewWithOptions(MustCompile(definition), Options[testState, testEvent]{
-		Limits: Limits{OperationTimeout: time.Second, VerificationTimeout: time.Second, MaxRecords: 3}, Unjournaled: true,
+		Limits:          Limits{OperationTimeout: time.Second, VerificationTimeout: time.Second, MaxRecords: 3},
+		RecorderTimeout: 10 * time.Second,
+		// The refusal is stamped before its Journal closure. Guard error
+		// formatting happens too early to delay publication of a stamped Record.
+		Journal: func(_ context.Context, snapshot Snapshot[testState, testEvent]) error {
+			if snapshot.Records == 2 {
+				close(entered)
+				<-release
+			}
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -350,13 +350,16 @@ func TestStableRetentionKeepsNewestCausalRecordsWhenPublicationIsLate(t *testing
 		result, _ := supervisor.Issue(context.Background(), testStart, &testData{})
 		done <- result
 	}()
-	stableAwait(t, failure.entered) // Seq 2 was decided, but is not published yet.
+	stableAwait(t, entered)
+	if got := supervisor.Snapshot().Records; got != 2 {
+		t.Fatalf("before overlapping calls, high-water mark = %d, want 2", got)
+	}
 	for range 3 {
 		if _, err := supervisor.Issue(context.Background(), testStart, &testData{}); !errors.Is(err, ErrBusy) {
 			t.Fatalf("overlapping Issue = %v", err)
 		}
 	}
-	releaseOnce.Do(func() { close(failure.release) })
+	releaseOnce.Do(func() { close(release) })
 	if result := stableAwait(t, done); !errors.Is(result.Err, ErrNotPermitted) {
 		t.Fatalf("delayed Issue = %+v", result)
 	}
