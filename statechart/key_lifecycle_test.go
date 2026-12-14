@@ -156,3 +156,48 @@ func TestCompiledHierarchyHandlesReorderedDeclarationsAndDeepInitialChains(t *te
 		t.Fatal("saved Position mutated")
 	}
 }
+
+// Equal map keys can have distinct representations. Fire passes the actual
+// event, enumeration keeps the first declaration, and Handler comes from States.
+func TestEqualKeysPreserveHandlerAndEventRepresentation(t *testing.T) {
+	negative := math.Copysign(0, -1)
+	type info = statechart.Info[float64, float64]
+	var observed []info
+	chart := statechart.MustCompile(statechart.Definition[float64, float64, int]{
+		States:    []statechart.State[float64, float64, int]{{Name: 0}, {Name: 1}, {Name: 2}},
+		Substates: []statechart.Substate[float64]{{Child: 1, Parent: 0}},
+		Transitions: []statechart.Transition[float64, float64, int]{
+			{From: 1, Event: negative, To: 2, Guard: func(_ context.Context, i info, _ int) error {
+				observed = append(observed, i)
+				return errors.New("decline")
+			}},
+			{From: negative, Event: 0, To: 2, Do: func(_ context.Context, i info, _ int) error {
+				observed = append(observed, i)
+				return nil
+			}},
+		},
+	})
+	instance, err := chart.New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrows := slices.Collect(chart.Arrows(1))
+	if len(arrows) != 2 || !math.Signbit(arrows[1].Event) || math.Signbit(arrows[1].Handler) {
+		t.Fatalf("Arrows changed key representation: %+v", arrows)
+	}
+	count := 0
+	for event := range instance.Permitted(t.Context(), 0) {
+		count++
+		if !math.Signbit(event) {
+			t.Fatal("Permitted lost the first event declaration")
+		}
+	}
+	observed = nil
+	if _, err := instance.Fire(t.Context(), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || len(observed) != 2 || math.Signbit(observed[0].Event) ||
+		math.Signbit(observed[1].Event) || math.Signbit(observed[1].Handler) {
+		t.Fatalf("permitted count %d, callbacks %+v", count, observed)
+	}
+}

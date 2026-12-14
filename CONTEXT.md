@@ -95,11 +95,12 @@ _Avoid_: Store, Recorder
 - One **Run** contains one root event and zero or more follow-up events.
 - A callback appends follow-ups to its current **Run**; it never synchronously starts another Runtime Run.
 - A **Statechart** creates independently stateful statechart instances.
-- A Statechart guard receives transition information, including the active source and inherited handler.
+- A Statechart guard receives the active source, declared handler and requested event. Fire, Permitted and Arrows follow the same inherited fallback order. Only Fire and Permitted evaluate Guards.
 - A **Store** applies a Machine transition inside one adapter-defined unit of work.
-- A Store invokes a loaded transition once and never retries effects automatically.
+- A Store invokes the callback once after loading the state and waits for it to finish. It never retries effects automatically. When Update returns, callback admission closes. Work already admitted by a broken adapter can still have effects.
 - An **Observation** belongs to exactly one **Step** and names exactly one exited or entered state.
 - An **Observer** is attached immutably for an Instance or Runtime's lifetime and is never attached to a Machine. The same Observer value may be shared by many executions; identity belongs in their typed data or context.
+- A timed Observer gets one delivery deadline. Earlier parent cancellation stays visible. A late return fails delivery without undoing a committed Step.
 - One committed position change produces zero or one Step. Flat self-transitions and Statechart internal transitions produce none.
 - A Runtime Run may contain zero or more Steps. Its Run identifier is the Step identifier of its first non-empty Step.
 - A **Position** contains one active state, zero or more enclosing ancestors, and no execution registry.
@@ -107,10 +108,12 @@ _Avoid_: Store, Recorder
 - One strict Machine definition may be shared by zero or more **Supervisors**.
 - One **Attempt** selects at most one transition for execution. Normal execution commits an external transition after verification succeeds; a purely logical transition can commit during Issue. Explicit Adjudicate can instead resolve a Fault through reconciliation.
 - One **Operation** owns a non-reusable token. A revoked Operation retains that token until its call and callbacks finish, so stale continuations cannot mutate a later Operation.
+- The Operation budget covers callback admission, external preparation and the final decision. The Supervisor checks elapsed time under its lock even if timer notification is late. Verification has a separate admission deadline.
 - A restored Supervisor preserves its **Execution ID**, saved Attempt high-water mark, and typed in-doubt Change evidence, and generates a fresh **Incarnation ID**. Pending evidence retains its original command's Incarnation ID. An in-doubt or faulted Snapshot restores Faulted and must reconcile through Recover or Adjudicate; it is never replayed automatically.
 - An external **Attempt** committed through Verify has one successful **Verification**. An issued Attempt that faults or remains pending may have none, and AdjudicateAdopt uses explicit reconciliation instead. A purely logical Attempt has none.
 - A **Fault** is not a Machine state and does not claim that an external system reached any physical condition.
-- A configured **Journal** durably records an in-doubt Snapshot before Issue. Controller fencing and atomic plant commands remain external responsibilities.
+- A configured **Journal** durably records an in-doubt Snapshot before Issue. A live Supervisor knows when preparation failed before dispatch and refuses Adopt. A restored preparation may represent dispatched work. Timestamps alone cannot distinguish those cases.
+- A Journal failure stays visible until a successful save covers the affected decision. Controller fencing and atomic plant commands remain external responsibilities.
 - Lifecycle Record identity is **Execution ID**, **Incarnation ID**, and Seq. Seq orders decisions within an incarnation; Restarts is a saved restoration count, not a uniqueness authority.
 - Recover does not reset Supervisor lifecycle history; ordinary bounded retention still applies. History retains the highest Seq values, regardless of publication order. A Recorder failure or busy delivery is exposed through Status.
 - Within one Supervisor, each Journal or Recorder admits at most one outstanding delivery and retains ownership until it ends. A shared adapter can still be called concurrently by different Supervisors. Trip and verification-expiry publication also prevent recovery until their delivery pipeline finishes. Expiry has the same ownership and original Change evidence whether Verify or a timer detects it; a timer never releases an enclosing Issue call.

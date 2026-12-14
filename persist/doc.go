@@ -9,15 +9,17 @@
 // the state change. Only work performed through that unit is atomic; a network
 // call made by an effect cannot be rolled back by the Store.
 //
-// A Store must never retry the callback. Fire and Step enforce one invocation
-// per call and report [ErrStoreContract] if an adapter repeats or omits it, or
-// reports success after a failed callback or with a different state. These
-// checks cannot verify that an adapter actually persisted its reported result.
-// A Store that returns after swallowing a callback panic or runtime.Goexit is
-// also rejected as an incomplete callback.
-// Effects may have escaped before a version conflict, cancellation, or commit failure is discovered. Retrying is
-// therefore a domain decision, not a storage convenience. A caller that does
-// retry should reload first and use a stable idempotency key. An outbox should
+// A Store must wait for the callback to finish and must never retry it.
+// Fire and Step report [ErrStoreContract] for a repeated or incomplete step,
+// including a swallowed panic or runtime.Goexit. They also reject success
+// without a callback, after a failed callback, or with a different state.
+// A retained callback cannot start work after the update closes. Work
+// already admitted can outlive a broken Store. These checks cannot verify
+// that an adapter actually persisted its reported result.
+//
+// Effects can escape before a version conflict, cancellation, or commit
+// failure is discovered. The application decides whether to retry. Callers
+// should reload first and use a stable idempotency key. An outbox should
 // enforce that key uniquely so a repeated command cannot enqueue two outbox
 // records. Relays and consumers still need idempotency because broker delivery
 // is commonly at least once.
@@ -29,9 +31,10 @@
 // The package supplies two adapters: [MemoryStore] for local execution and
 // tests, and [FuncStore] for binding an application transaction implementation.
 // [Fire] reports the Store's state result. [Step] additionally exposes whether
-// the transition callback ran, its From and attempted To, and whether the Store
-// confirmed success. A failed Store result is never treated as proof that an
-// external commit did not occur.
+// the transition callback ran, the loaded From, the state To returned by the
+// transition, and whether the Store confirmed success. To equals From on
+// refusal or effect failure. A later Store error can leave To at the selected
+// destination even though the durable outcome is unknown.
 //
 // Production database adapters remain application-owned. The persist/persisttest
 // package supplies reusable contract checks; applications should also test

@@ -118,3 +118,26 @@ func TestRestoreAdoptionPreservesOriginalChange(t *testing.T) {
 		t.Fatalf("adoption evidence mismatch: %+v", record)
 	}
 }
+
+func TestUncompiledMachineCannotExecuteOrClaimARefusal(t *testing.T) {
+	var machine Machine[any, any, struct{}]
+	if _, ok := machine.Initial(); ok || machine.Refused("state", []int{1}) || machine.Refused([]int{1}, "event") {
+		t.Fatal("zero Machine reported a defined state or refusal")
+	}
+	options := Options[any, any]{Limits: limits()}
+	if _, err := New(&machine, limits()); !errors.Is(err, ErrNilMachine) {
+		t.Fatalf("New = %v", err)
+	}
+	if _, err := NewWithOptions(&machine, options); !errors.Is(err, ErrNilMachine) {
+		t.Fatalf("NewWithOptions = %v", err)
+	}
+	if _, err := Restore(&machine, Snapshot[any, any]{}, limits()); !errors.Is(err, ErrNilMachine) {
+		t.Fatalf("Restore = %v", err)
+	}
+	if _, err := RestoreWithOptions(&machine, Snapshot[any, any]{}, options); !errors.Is(err, ErrNilMachine) {
+		t.Fatalf("RestoreWithOptions = %v", err)
+	}
+	if err := machine.WriteDOT(nil); !errors.Is(err, ErrNilMachine) {
+		t.Fatalf("WriteDOT = %v", err)
+	}
+}

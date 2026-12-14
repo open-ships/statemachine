@@ -1,13 +1,15 @@
 # statemachine
 
 Finite state machines in Go. The root library and its unit tests use only the standard library.
-The optional SQLite integration tests live in a separate module.
+A [downstream consumer](integration/compat) checks the stable API. The
+[SQLite integration suite](integration/sqlite) exercises real transactions.
+Both live in separate modules.
 
 Version **1.4.0 is the first stable release**. Earlier tags are prerelease history;
 see [the migration guide](MIGRATION.md) before upgrading. The module path stays the same.
 
-```go
-import "github.com/open-ships/statemachine"
+```sh
+go get github.com/open-ships/statemachine
 ```
 
 📖 **[Reference documentation on pkg.go.dev](https://pkg.go.dev/github.com/open-ships/statemachine)**
@@ -17,16 +19,9 @@ import "github.com/open-ships/statemachine"
 A finite state machine is a partial function from `(state, event)` to `state`. This package keeps
 that function as its core and builds optional state owners around it.
 
-**A `Machine` does not hold the current state.** It is an immutable compiled definition. `Next`
-answers a pure question about a value you own and never runs the selected row's effect:
-
-```go
-next, err := orders.Next(ctx, order.State, Submit, cmd)
-```
-
-Use `Next` for planning or a row with no `Do`. To perform an effectful row, use
-an `Instance`, queued Runtime, or Store-backed execution; assigning the `Next`
-result would intentionally skip its effect.
+A `Machine` is an immutable compiled definition. Pass the current state to
+`Machine.Next` to ask which destination a command would select. It evaluates
+Guards and never calls the row's `Do` effect.
 
 One definition can serve a million aggregates and any number of goroutines. When the package should
 own execution state instead, construct one `Instance` per aggregate. The [`queued`](queued) package
@@ -39,85 +34,136 @@ These modules remain separate because they have different concurrency, commit, a
 
 ## Hello world
 
+Save either complete program below as `main.go` in a module with the library
+installed and run `go run main.go`. The tests run both programs and check their output.
+
 ```go
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/open-ships/statemachine"
+)
+
 type State string
 type Event string
 
 const (
-	Off State = "off"
-	On  State = "on"
+	Off  State = "off"
+	On   State = "on"
+	Flip Event = "flip"
 )
-const Flip Event = "flip"
-
-var light = statemachine.MustCompile([]statemachine.Transition[State, Event, struct{}]{
-	{From: Off, Event: Flip, To: On},
-	{From: On, Event: Flip, To: Off},
-})
 
 func main() {
-	s := Off
-	s, _ = light.Next(context.Background(), s, Flip, struct{}{})
-	fmt.Println(s) // on
+	light := statemachine.MustCompile([]statemachine.Transition[State, Event, struct{}]{
+		{From: Off, Event: Flip, To: On},
+		{From: On, Event: Flip, To: Off},
+	})
+	next, err := light.Next(context.Background(), Off, Flip, struct{}{})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(next)
 }
+
+// Output:
+// on
 ```
 
-States and events are your own defined types with named constants, so `Flipp` and `Of` are compile
-errors rather than a 3 a.m. page.
+Named types and constants make misspellings of states and events compile errors.
 
 ## A real machine
 
+This order table uses strings for brevity. A Guard returns `nil` to accept a row
+or an error to try the next row. If every candidate declines, the refusal wraps
+`ErrNotPermitted` and the reasons. Check the specific reason first when the
+application handles it differently from a general refusal.
+
+In this program the empty order stays in draft. For the second order, `Fire`
+runs the payment effect before publishing the paid state. Set `InStock` to
+`false` to see the fallback shipping destination.
+
 ```go
-// Note the =: an alias, not a defined type, so Compile can infer S, E and T.
-type row = statemachine.Transition[State, Event, *Cmd]
+package main
 
-var table = []row{
-	{From: Draft,   Event: Submit, To: Pending,     Guard: hasLines},
-	{From: Draft,   Event: Cancel, To: Cancelled},
+import (
+	"context"
+	"errors"
+	"fmt"
 
-	{From: Pending, Event: Pay,    To: Paid,        Do: charge},
+	"github.com/open-ships/statemachine"
+)
 
-	// Two rows share Paid+Ship. The first whose guard applies wins; the second
-	// is the unguarded default arm.
-	{From: Paid,    Event: Ship,   To: Shipped,     Guard: inStock},
-	{From: Paid,    Event: Ship,   To: Backordered},
+type Order struct {
+	Lines   int
+	InStock bool
+	Receipt string
 }
 
-var orders = statemachine.MustCompile(table)
-```
+var errNoLines = errors.New("order has no lines")
 
-**Guards return a reason, not a bool.** `nil` applies, any error declines. Declining is not a
-failure — it drops that row and tries the next one, so a trailing unguarded row is a default arm, the
-semantics of a `switch`. Only when no row is left does the reason reach the caller:
-
-```go
-_, err := orders.Next(ctx, Delivered, Refund, cmd)
-
-errors.Is(err, statemachine.ErrNotPermitted) // true: the machine refused    -> 409
-errors.Is(err, ErrWindowClosed)              // true: and this is why        -> 422
-```
-
-That is the whole 409-versus-422 story, with no second error type and no `errors.As`.
-
-**Effects run only behind a state owner.** `Machine.Next` never calls `Do`. `Instance.Fire`, a queued
-runtime, or Store-backed execution runs the selected effect and publishes the destination only when
-`Do` returns `nil`. An Instance returns a `Do` error unchanged; other state owners can also
-report scheduling, persistence, or observation failures:
-
-```go
-{From: Pending, Event: Pay, To: Paid, Do: func(ctx context.Context, c *Cmd) error {
-	return c.gateway.Charge(ctx, c.Order.ID, c.Order.Cents) // fails -> stays Pending
-}},
-```
-
-**Affordances come from the same selection rule as execution.** They describe the state and data
-used for the query; those values can change before a click is handled, so the handler must still
-check its execution result:
-
-```go
-for event, to := range orders.Permitted(ctx, o.State, cmd) {
-	fmt.Println(event, "->", to) // ship -> shipped, cancel -> refunded
+func hasLines(_ context.Context, o *Order) error {
+	if o.Lines == 0 {
+		return errNoLines
+	}
+	return nil
 }
+
+func inStock(_ context.Context, o *Order) error {
+	if !o.InStock {
+		return errors.New("out of stock")
+	}
+	return nil
+}
+
+func main() {
+	type row = statemachine.Transition[string, string, *Order]
+	orders := statemachine.MustCompile([]row{
+		{From: "draft", Event: "submit", To: "pending", Guard: hasLines},
+		{From: "pending", Event: "pay", To: "paid", Do: func(_ context.Context, o *Order) error {
+			o.Receipt = "R1"
+			return nil
+		}},
+		{From: "paid", Event: "ship", To: "shipped", Guard: inStock},
+		{From: "paid", Event: "ship", To: "backordered"},
+		{From: "paid", Event: "cancel", To: "refunded"},
+	})
+
+	ctx := context.Background()
+	next, err := orders.Next(ctx, "draft", "submit", &Order{})
+	fmt.Println(next, errors.Is(err, errNoLines), errors.Is(err, statemachine.ErrNotPermitted))
+
+	o := &Order{Lines: 1, InStock: true}
+	run := statemachine.NewInstance(orders, "draft")
+	if _, err := run.Fire(ctx, "submit", o); err != nil {
+		panic(err)
+	}
+	if _, err := run.Fire(ctx, "pay", o); err != nil {
+		panic(err)
+	}
+	fmt.Println(run.State(), o.Receipt)
+	for event, to := range run.Permitted(ctx, o) {
+		fmt.Println(event, "->", to)
+	}
+}
+
+// Output:
+// draft true true
+// paid R1
+// ship -> shipped
+// cancel -> refunded
 ```
+
+The receipt assignment stands in for a local effect. If an effect fails,
+`Instance.Fire` returns its error and keeps the previous state. For durable
+changes, use a [transactional Store](persist/example_test.go).
+
+`Permitted` evaluates Guards using the current state and supplied data.
+Both can change before a user acts. Check the result of `Fire` even when
+the event was permitted earlier. See the [typed order examples](example_test.go)
+for more ways to use the same table.
 
 ## Interface
 
@@ -172,6 +218,27 @@ are required. Runnable flat-machine examples are in [`example_test.go`](example_
 | Hierarchy, initial substates, entry/exit, reentry | `statechart` | immutable chart plus one stateful instance per aggregate |
 | Explicit issue/verification and latched faults | `supervised.Supervisor` | requires reconciliation; normal external commits follow Verify, logical commits occur in Issue |
 
+## Handling failures
+
+Decide whether to retry from the state owner's outcome. An error alone can leave
+several possibilities open.
+
+| Outcome | What is known | What to do |
+|---|---|---|
+| `Machine.Next` declines | No row applied. No `Do` ran. | Inspect the Guard reasons and correct the request. |
+| An Instance effect or Statechart action fails | The source remains committed. Earlier work can survive the failure. | Reconcile partial effects before retrying. |
+| An Observer fails during publication | Its Step already committed. A queued Run may have more outcomes. | Repair the observer separately. Avoid replaying the effect to redeliver an observation. |
+| A queued follow-up fails | Earlier Steps stand. The remaining follow-ups are discarded. | Use the returned state and check the error for both execution and observation failures. |
+| `persist.Step` returns `Confirmed == false` | The durable outcome can be unknown. | Reload the aggregate and check the command ID before retrying. |
+| A Supervisor faults | External work may have started. | Inspect the Fault and reconcile before recovery. |
+| Journal or Recorder delivery fails | A completed decision stands. The durable copy may lag. | Inspect `Status` and `Records`, then reconcile the durable copy. |
+
+Use `ContainedObserver` with a reporter when command handling and observation
+failures need separate handling. For a shared Machine with queued follow-ups,
+[bind Enqueue to each command's Runtime](queued/example_test.go).
+
+## Execution details
+
 The supervised module is not a safety-rated controller. It cannot terminate a callback that ignores
 cancellation or replace independent emergency stop, safe torque off, guarding, collision protection,
 or human-presence separation. Its detailed operating assumptions and prohibited uses are in
@@ -186,14 +253,18 @@ asynchronous expiry and secondary causes, remain available through `Records` aft
 Within one Supervisor, Journal and Recorder delivery each admit one callback at a time and retain ownership after a
 caller timeout until the callback actually ends. Busy delivery is visible in `Status`; it is not
 queued or automatically retried.
-After a Fault, explicit Adjudicate can retain state, adopt an in-doubt destination, or override
-to a declared state through reconciliation. Adoption records that decision without claiming a successful Verify.
 
-A queued callback schedules same-runtime follow-ups with `runtime.Enqueue` and the context it was
-given. Naming the Runtime makes cross-Runtime mistakes return `ErrWrongRuntime`; finite limits bound
-outstanding roots and cumulative Run work. `queued.NewWithOptions` combines limits and observers;
-`LastPanic` retains the latest originating stack while Fire re-panics the original value. It must never synchronously call `Runtime.Fire`;
-replacing that context defeats deadlock detection.
+An Operation checks its deadline before dispatch and at the decision. If preparation
+fails before dispatch, the live Supervisor refuses adoption. A restored in-doubt
+preparation requires reconciliation because dispatch may have occurred after that
+save. `Adjudicate` can retain state, adopt a supported in-doubt destination, or
+override to a declared state. Adoption makes no claim that Verify succeeded.
+
+Queued callbacks use `runtime.Enqueue` with their supplied context. A different
+Runtime returns `ErrWrongRuntime`. Never call `Runtime.Fire` synchronously from a
+callback. Replacing the callback context defeats deadlock detection.
+`queued.NewWithOptions` combines root and Run limits with observers. `LastPanic`
+retains a bounded stack when Fire propagates a callback panic.
 
 Statechart inspection is split between immutable definition facts and one
 execution's current position. `Chart.States` enumerates compiled states,
@@ -224,13 +295,18 @@ database Store should put aggregate changes and an outbox record in the same uni
 performed through that transaction is atomic. A conflict discovered after an effect is not retried;
 an application retry must reload and use a stable idempotency key. `persist.Fire` and `persist.Step`
 detect repeated or incomplete callbacks when Update returns, and reject successful Store results
-that omit a callback, hide a callback failure, or report a different destination. They never execute a repeated transition step. Use the reusable
+that omit a callback, hide a callback failure, or report a different destination.
+Retained callbacks cannot start a new step after Update closes.
+An already admitted step may outlive a broken adapter. Use the reusable
 [`persist/persisttest`](persist/persisttest) conformance suite and the
 [SQLite integration example](integration/sqlite) to verify an adapter against a real transaction.
-`persist.Step` additionally reports the loaded From and attempted To, but only
-`StepResult.Confirmed` says the Store returned success and passed the detectable contract checks;
-false is not proof that
-an external commit did not happen.
+`persist.Step` reports the loaded `From` and the transition's returned `To` when
+`Attempted` is true. On refusal or effect failure, `To` equals `From`. After a
+successful transition, a subsequent Store failure can leave `To` at the proposed
+destination. Only `Confirmed` says the Store returned success and passed the
+detectable contract checks. Bind command IDs to their order and intent. A
+collision with a different order must abort the transaction. Check that the
+outbox insert wrote exactly one row.
 
 The rest — guard purity, how `ErrNotPermitted` propagates through nested machines, why `S` and `E`
 must be strictly comparable and equal to themselves (NaN-bearing keys are rejected), and why generated tables want `Compile` rather than `MustCompile` — are

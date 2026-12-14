@@ -8,10 +8,11 @@ type Timer interface {
 }
 
 // Clock supplies wall/monotonic time and operation/verification deadline
-// notification. Verification timers are notification only: Verify also checks
-// the stored deadline under the Supervisor lock before it admits work, so a
-// late, early, repeated, or absent timer callback can delay fault latching
-// but can never admit expired work.
+// notification. The Supervisor checks the Operation deadline under its lock
+// before callback admission and successful decisions. Verify separately
+// checks the pending Change's deadline before admission. Reaching either
+// deadline counts as expiry, even if its timer is delayed. A blocked callback
+// still needs timer notification or cancellation to wake its waiter.
 //
 // Implementations must honor this contract; the Supervisor calls Now,
 // AfterFunc, and Timer.Stop while holding its internal lock:

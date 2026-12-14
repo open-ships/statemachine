@@ -1,23 +1,29 @@
 // Package queued owns a machine's current state and runs each call to Fire as
 // a serialized, run-to-completion cascade.
 //
-// A transition effect can append work to its current cascade through its named
-// Runtime:
+// A transition effect can append work to its current Run. To share one
+// Machine across orders, bind Enqueue to the owning Runtime for each command.
 //
-//	var run *queued.Runtime[State, Event, *Command]
-//	Do: func(ctx context.Context, cmd *Command) error {
-//		return run.Enqueue(ctx, notify, cmd)
+//	type Command struct {
+//	    Enqueue func(context.Context, Event, *Command) error
 //	}
 //
-// Follow-up events run in FIFO order before the next external Fire.
-// Runtime.Enqueue is deliberately different from recursively calling
-// Runtime.Fire: a recursive
-// synchronous call could not complete until the cascade that made it had
-// completed. Runtime.Fire detects that mistake when the callback keeps its
-// supplied context and reports [ErrReentrant]. Never replace the context to
-// evade that check; the call can deadlock behind its own root. Synchronous Fire
-// from a callback to another queued Runtime is rejected too, avoiding
-// cross-runtime wait cycles.
+//	// Inside a transition effect
+//	return cmd.Enqueue(ctx, notify, cmd)
+//
+//	// At the call site
+//	cmd := &Command{Enqueue: run.Enqueue}
+//	next, err := run.Fire(ctx, submit, cmd)
+//
+// Follow-ups run in FIFO order before the next external root. A different
+// Runtime returns [ErrWrongRuntime]. Cancelling the root stops subsequent
+// follow-ups even when their own contexts are detached. A completed or
+// aborted Run no longer accepts events.
+//
+// Never call Runtime.Fire synchronously from a callback. Such a call would
+// wait for the very Run that made it. Fire reports [ErrReentrant] when the
+// callback keeps the supplied context. Replacing it can deadlock. Synchronous
+// calls to another queued Runtime are also rejected to avoid wait cycles.
 //
 // Runtime publishes a destination only after the selected transition's Do
 // returns nil. That makes State the last committed state; it does not make

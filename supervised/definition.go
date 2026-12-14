@@ -489,10 +489,14 @@ func (m *Machine[S, E, T]) External() bool {
 	return m.external
 }
 
+func (m *Machine[S, E, T]) compiled() bool {
+	return m != nil && m.stateIndex != nil
+}
+
 // Initial reports the definition's canonical initial state. The boolean is
-// false for a nil Machine.
+// false for a nil or uncompiled Machine.
 func (m *Machine[S, E, T]) Initial() (S, bool) {
-	if m == nil {
+	if !m.compiled() {
 		var zero S
 		return zero, false
 	}
@@ -545,7 +549,7 @@ func (m *Machine[S, E, T]) Transitions() iter.Seq[TransitionInfo[S, E]] {
 // Refused reports whether definition explicitly refuses event in state. A
 // terminal state implicitly refuses every declared event.
 func (m *Machine[S, E, T]) Refused(state S, event E) bool {
-	if m == nil {
+	if !m.compiled() || !keycheck.Value(state) || !keycheck.Value(event) {
 		return false
 	}
 	info, stateKnown := m.stateIndex[state]

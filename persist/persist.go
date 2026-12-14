@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"sync/atomic"
+	"sync"
 
 	"github.com/open-ships/statemachine"
 	"github.com/open-ships/statemachine/internal/keycheck"
@@ -46,9 +46,9 @@ var (
 	ErrStepNotCalled = errors.New("persist: store returned success without calling the transition step")
 	// ErrStepFailed reports Store success after its transition callback failed.
 	ErrStepFailed = errors.New("persist: store returned success after the transition step failed")
-	// ErrStepIncomplete reports that a Store returned after its callback stopped
-	// without returning, for example by swallowing a panic or runtime.Goexit.
-	ErrStepIncomplete = errors.New("persist: store returned after the transition step stopped without returning")
+	// ErrStepIncomplete reports that a Store returned without a completed
+	// callback, including an early return or a swallowed panic or Goexit.
+	ErrStepIncomplete = errors.New("persist: store returned before the transition step completed")
 	// ErrStateMismatch reports Store success with a state different from the
 	// successful transition callback's destination, or an invalid state value.
 	ErrStateMismatch = errors.New("persist: store returned a different committed state")
@@ -59,16 +59,12 @@ var (
 //
 // After loading the state, Update must call step exactly once and commit the
 // state step returns only when step succeeds. It must not retry step.
-// Fire and Step detect repeated callbacks and successful returns without a
-// callback, after a failed callback, or with a different state, and callbacks
-// that stopped without returning while the Store still returned. They report
-// [ErrStoreContract] and never execute a repeated step. These checks cannot
-// verify that an adapter actually persisted its reported result.
-// Detection covers calls made before Update returns, including calls from
-// other goroutines that Update joins. A Store that violates the contract by
-// invoking step again after Update has already returned races with the
-// caller's use of the result; no detection window can cover that, so such a
-// Store is simply broken.
+// Update must wait for the callback to return. Fire and Step detect repeated
+// or incomplete callbacks and success without a callback, after a failed
+// callback, or with a different state. They report [ErrStoreContract].
+// A retained callback invoked after the update closes returns an error and
+// cannot start an effect. An invocation already in progress may still have
+// effects. These checks cannot verify that a Store persisted its result.
 // Implementations that can race with another process must use a conditional
 // write and report an error matching [ErrConflict] when it loses. If step
 // panics, the Store must abort its unit of work and propagate the panic.
@@ -168,48 +164,72 @@ func apply[K, S, E comparable, T, X any](
 	if machine == nil {
 		machine = new(statemachine.Machine[S, E, T])
 	}
-	var started atomic.Bool
-	var repeated atomic.Bool
-	var completed atomic.Bool
-	firstDone := make(chan struct{})
-	state, err := store.Update(ctx, key, func(ctx context.Context, from S, unit X) (S, error) {
-		if !started.CompareAndSwap(false, true) {
-			repeated.Store(true)
+	// The mutex orders callback admission and result publication against
+	// Update returning. Never hold it while running adapter or application
+	// code. Once closed, the result and all three flags are immutable.
+	var mu sync.Mutex
+	var closed, started, repeated, completed bool
+	step := func(ctx context.Context, from S, unit X) (S, error) {
+		mu.Lock()
+		if started {
+			if !closed {
+				repeated = true
+			}
+			mu.Unlock()
 			return from, errors.Join(ErrStoreContract, ErrStepRepeated)
 		}
-		defer close(firstDone)
+		if closed {
+			mu.Unlock()
+			return from, ErrStoreContract
+		}
+		started = true
+		mu.Unlock()
+
 		var value T
 		if data != nil {
 			value = data(unit)
 		}
-		result.From = from
-		result.To = from
-		result.Attempted = true
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			return from, errors.Join(ErrStoreContract, ErrStepIncomplete)
+		}
+		result.From, result.To, result.Attempted = from, from, true
+		mu.Unlock()
+
 		execution := statemachine.NewInstance(machine, from)
 		to, transitionErr := execution.Fire(ctx, event, value)
-		result.To = to
-		result.TransitionError = transitionErr
-		completed.Store(true)
-		return to, transitionErr
-	})
-	if started.Load() {
-		<-firstDone
-		if !completed.Load() {
-			failure := errors.Join(ErrStoreContract, ErrStepIncomplete, err)
-			if repeated.Load() {
-				failure = errors.Join(failure, ErrStepRepeated)
-			}
-			return state, result, failure
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			return from, errors.Join(ErrStoreContract, ErrStepIncomplete, transitionErr)
 		}
+		result.To, result.TransitionError = to, transitionErr
+		completed = true
+		return to, transitionErr
 	}
-	if repeated.Load() {
-		result.Confirmed = false
+	state, err := func() (S, error) {
+		defer func() {
+			mu.Lock()
+			closed = true
+			mu.Unlock()
+		}()
+		return store.Update(ctx, key, step)
+	}()
+	if started && !completed {
+		failure := errors.Join(ErrStoreContract, ErrStepIncomplete, err)
+		if repeated {
+			failure = errors.Join(failure, ErrStepRepeated)
+		}
+		return state, result, failure
+	}
+	if repeated {
 		return state, result, errors.Join(ErrStoreContract, ErrStepRepeated, err)
 	}
-	if !started.Load() && err == nil {
+	if !started && err == nil {
 		return state, result, errors.Join(ErrStoreContract, ErrStepNotCalled)
 	}
-	if err == nil && started.Load() {
+	if err == nil && started {
 		if result.TransitionError != nil {
 			return state, result, errors.Join(ErrStoreContract, ErrStepFailed, result.TransitionError)
 		}

@@ -47,7 +47,7 @@ type shape[S comparable] struct {
 	reflexive bool
 }
 
-func compileShape[S comparable](order []S, parents, initials map[S]S) *shape[S] {
+func compileShape[S comparable](order []S, parents, initials map[S]S) (*shape[S], []int) {
 	result := &shape[S]{
 		nodes:     make([]shapeNode[S], len(order)),
 		index:     make(map[S]int, len(order)),
@@ -100,7 +100,7 @@ func compileShape[S comparable](order []S, parents, initials map[S]S) *shape[S] 
 			node.destination = result.nodes[result.index[initial]].destination
 		}
 	}
-	return result
+	return result, preorder
 }
 
 func (s *shape[S]) stateIndex(state S) (int, bool) {
@@ -289,41 +289,17 @@ func (c *Chart[S, E, T]) Arrows(source S) iter.Seq[Arrow[S, E]] {
 			return
 		}
 
-		seen := make(map[E]struct{})
-		for index := start; index != -1; index = c.shape.nodes[index].parent {
-			declaration := c.shape.nodes[index].state
-			for _, event := range c.events[declaration] {
-				if _, duplicate := seen[event]; duplicate {
-					continue
-				}
-				seen[event] = struct{}{}
-				if !c.arrowsForEvent(source, event, yield) {
+		for event, h := range c.inherited(start) {
+			for candidate := range c.candidates(source, event, h) {
+				info := candidate.info
+				if !yield(Arrow[S, E]{
+					Source: source, Handler: info.Handler, Target: info.Target,
+					Destination: info.Destination, Event: info.Event, Kind: info.Kind,
+					Guarded: candidate.row.guard != nil,
+				}) {
 					return
 				}
 			}
 		}
 	}
-}
-
-func (c *Chart[S, E, T]) arrowsForEvent(source S, event E, yield func(Arrow[S, E]) bool) bool {
-	for index := c.shape.index[source]; index != -1; index = c.shape.nodes[index].parent {
-		handler := c.shape.nodes[index].state
-		for _, transition := range c.rows[transitionKey[S, E]{handler, event}] {
-			destination := source
-			if transition.Kind != Internal {
-				destination = c.destination(transition.To)
-			}
-			if !yield(Arrow[S, E]{
-				Source: source, Handler: handler, Target: transition.To,
-				Destination: destination, Event: event, Kind: transition.Kind,
-				Guarded: transition.Guard != nil,
-			}) {
-				return false
-			}
-			if transition.Guard == nil {
-				return true
-			}
-		}
-	}
-	return true
 }

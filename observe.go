@@ -105,8 +105,10 @@ func Observers[S, E comparable, T any](observers ...Observer[S, E, T]) Observer[
 // [ErrObserverFailed] while the committed state change stands. Panics and
 // runtime.Goexit inside the wrapped observer keep their original stacks.
 //
-// The callback receives a context derived from the request with the timeout
-// deadline; its values and earlier cancellation are preserved. The context is
+// One deadline covers context setup, scheduling and execution. A callback
+// that returns at or after that deadline times out even if the timer is
+// delayed. The derived context preserves request values, earlier deadlines
+// and earlier cancellation. The context is
 // canceled when delivery finishes, so cooperative callbacks can stop promptly.
 // Request cancellation does not skip delivery or by itself cause a timeout.
 //

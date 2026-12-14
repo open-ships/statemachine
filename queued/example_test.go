@@ -11,7 +11,10 @@ import (
 func Example() {
 	type State string
 	type Event string
-	type Command struct{ Trace []string }
+	type Command struct {
+		Enqueue func(context.Context, Event, *Command) error
+		Trace   []string
+	}
 
 	const (
 		Pending    State = "pending"
@@ -22,13 +25,12 @@ func Example() {
 		Capture   Event = "capture"
 	)
 
-	var run *queued.Runtime[State, Event, *Command]
 	machine := statemachine.MustCompile([]statemachine.Transition[State, Event, *Command]{
 		{
 			From: Pending, Event: Authorize, To: Authorized,
 			Do: func(ctx context.Context, command *Command) error {
 				command.Trace = append(command.Trace, "authorized")
-				return run.Enqueue(ctx, Capture, command)
+				return command.Enqueue(ctx, Capture, command)
 			},
 		},
 		{
@@ -40,13 +42,19 @@ func Example() {
 		},
 	})
 
-	run = queued.New(machine, Pending)
-	command := &Command{}
-	state, err := run.Fire(context.Background(), Authorize, command)
-	fmt.Println(state, err)
-	fmt.Println(command.Trace)
+	// Bind Enqueue to the owner of this order. Both orders share one Machine.
+	authorize := func(run *queued.Runtime[State, Event, *Command]) {
+		cmd := &Command{Enqueue: run.Enqueue}
+		state, err := run.Fire(context.Background(), Authorize, cmd)
+		fmt.Println(state, cmd.Trace, err)
+	}
+	first, second := queued.New(machine, Pending), queued.New(machine, Pending)
+	authorize(first)
+	fmt.Println("second order", second.State())
+	authorize(second)
 
 	// Output:
-	// settled <nil>
-	// [authorized captured]
+	// settled [authorized captured] <nil>
+	// second order pending
+	// settled [authorized captured] <nil>
 }

@@ -15,8 +15,8 @@ var (
 	// ErrInvalidKey reports an unhashable or non-reflexive state or event.
 	ErrInvalidKey = statemachine.ErrInvalidKey
 
-	// ErrNilMachine reports construction from a nil Machine.
-	ErrNilMachine = errors.New("supervised: nil machine")
+	// ErrNilMachine reports a missing or uncompiled strict Machine.
+	ErrNilMachine = errors.New("supervised: nil or uncompiled machine")
 	// ErrInvalidLimits reports zero or negative execution limits.
 	ErrInvalidLimits = errors.New("supervised: limits must be positive and finite")
 	// ErrNotStarted reports Issue before successful Start.
@@ -51,8 +51,8 @@ var (
 	ErrUnknownEvent = errors.New("supervised: event is undeclared")
 	// ErrCounterExhausted reports an Attempt or Revision counter at MaxUint64.
 	ErrCounterExhausted = errors.New("supervised: counter exhausted")
-	// ErrInvalidSnapshot reports missing durable execution identity.
-	ErrInvalidSnapshot = errors.New("supervised: snapshot has no execution identity")
+	// ErrInvalidSnapshot reports missing identity or inconsistent durable evidence.
+	ErrInvalidSnapshot = errors.New("supervised: invalid snapshot identity or recovery evidence")
 	// ErrSnapshotVersion reports a Snapshot whose schema version this module
 	// does not understand. Migrate the stored Snapshot before restoring.
 	ErrSnapshotVersion = errors.New("supervised: unsupported snapshot version")
@@ -180,7 +180,8 @@ type Limits struct {
 
 // PendingSnapshot is the durable identity of external work that may have
 // reached a controller. It is evidence for reconciliation, never authority to
-// replay or commit the Change.
+// replay or commit the Change. IssuedAt records the start of preparation
+// and may be zero. Pending identity and InDoubt establish the evidence.
 type PendingSnapshot[S, E comparable] struct {
 	StartedAt            time.Time
 	Attempt              AttemptID

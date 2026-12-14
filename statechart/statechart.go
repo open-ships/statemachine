@@ -4,7 +4,9 @@
 // Instance owns one active state. Transitions declared on a parent state are
 // inherited by its descendants. Selection starts at the active state and walks
 // toward its ancestors; guarded rows that decline do not hide an applicable
-// row higher in the hierarchy.
+// row higher in the hierarchy. Compilation links each handler to its nearest
+// ancestor for the same event. Fire, Permitted and Arrows share this order
+// and the same initial-state descent. Arrows never evaluates Guards.
 //
 // External transitions run exit actions from the active state toward, but not
 // including, the least common ancestor of Source and Target. The transition
@@ -163,8 +165,8 @@ type stateActions[S, E comparable, T any] struct {
 // to create an Instance.
 type Chart[S, E comparable, T any] struct {
 	states         map[S]stateActions[S, E, T]
-	rows           map[transitionKey[S, E]][]Transition[S, E, T]
-	events         map[S][]E
+	lookup         map[transitionKey[S, E]]*handler[S, E, T]
+	handlers       map[S][]*handler[S, E, T]
 	shape          *shape[S]
 	reflexiveEvent bool
 }
@@ -185,8 +187,8 @@ func Compile[S, E comparable, T any](definition Definition[S, E, T]) (*Chart[S, 
 	}
 	c := &Chart[S, E, T]{
 		states:         make(map[S]stateActions[S, E, T], len(definition.States)),
-		rows:           make(map[transitionKey[S, E]][]Transition[S, E, T], len(definition.Transitions)),
-		events:         make(map[S][]E),
+		lookup:         make(map[transitionKey[S, E]]*handler[S, E, T], len(definition.Transitions)),
+		handlers:       make(map[S][]*handler[S, E, T]),
 		reflexiveEvent: keycheck.ReflexiveType[E](),
 	}
 	order := make([]S, 0, len(definition.States))
@@ -299,16 +301,23 @@ func Compile[S, E comparable, T any](definition Definition[S, E, T]) (*Chart[S, 
 				unguarded[key] = index
 			}
 		}
-		if _, seen := c.rows[key]; !seen {
-			c.events[transition.From] = append(c.events[transition.From], transition.Event)
+		h := c.lookup[key]
+		if h == nil {
+			h = &handler[S, E, T]{event: transition.Event}
+			c.lookup[key] = h
+			c.handlers[transition.From] = append(c.handlers[transition.From], h)
 		}
-		c.rows[key] = append(c.rows[key], transition)
+		h.rows = append(h.rows, compiledRow[S, E, T]{
+			target: transition.To, kind: transition.Kind, guard: transition.Guard, do: transition.Do,
+		})
 	}
 
 	if len(problems) != 0 {
 		return nil, errors.Join(problems...)
 	}
-	c.shape = compileShape(order, parents, initials)
+	shape, preorder := compileShape(order, parents, initials)
+	c.shape = shape
+	c.linkHandlers(preorder)
 	return c, nil
 }
 
@@ -419,39 +428,6 @@ func (c *Chart[S, E, T]) newInstance(
 func (c *Chart[S, E, T]) destination(state S) S {
 	node := c.shape.nodes[c.shape.index[state]]
 	return c.shape.nodes[node.destination].state
-}
-
-type selected[S, E comparable, T any] struct {
-	transition Transition[S, E, T]
-	info       Info[S, E]
-}
-
-func (c *Chart[S, E, T]) selectTransition(ctx context.Context, source S, event E, data T) (selected[S, E, T], []error, bool) {
-	if c == nil || c.shape == nil {
-		return selected[S, E, T]{}, nil, false
-	}
-	var reasons []error
-	for index := c.shape.index[source]; index != -1; index = c.shape.nodes[index].parent {
-		state := c.shape.nodes[index].state
-		for _, transition := range c.rows[transitionKey[S, E]{state, event}] {
-			destination := source
-			if transition.Kind != Internal {
-				destination = c.destination(transition.To)
-			}
-			info := Info[S, E]{
-				Source: source, Handler: state, Target: transition.To,
-				Destination: destination, Event: event, Kind: transition.Kind,
-			}
-			if transition.Guard != nil {
-				if err := transition.Guard(ctx, info, data); err != nil {
-					reasons = append(reasons, err)
-					continue
-				}
-			}
-			return selected[S, E, T]{transition: transition, info: info}, reasons, true
-		}
-	}
-	return selected[S, E, T]{}, reasons, false
 }
 
 // Phase identifies the lifecycle phase in which an Action failed.
@@ -589,18 +565,17 @@ func (i *Instance[S, E, T]) Fire(ctx context.Context, event E, data T) (S, error
 	if !ok {
 		return source, &refusal[S, E]{source, event, append([]error{ErrNotPermitted}, reasons...)}
 	}
-	transition := selection.transition
 	info := selection.info
 	destination := info.Destination
 
-	if transition.Kind == Internal {
-		if err := runAction(ctx, transition.Do, info, data); err != nil {
+	if info.Kind == Internal {
+		if err := runAction(ctx, selection.row.do, info, data); err != nil {
 			return source, &ActionError{Phase: PhaseEffect, Err: err}
 		}
 		return source, nil
 	}
 
-	exits, entries := i.chart.shape.paths(source, transition.To, destination, transition.Kind == Reentry)
+	exits, entries := i.chart.shape.paths(source, info.Target, destination, info.Kind == Reentry)
 	completedExits := 0
 	for _, state := range exits {
 		for index, action := range i.chart.states[state].exit {
@@ -616,7 +591,7 @@ func (i *Instance[S, E, T]) Fire(ctx context.Context, event E, data T) (S, error
 			completedExits++
 		}
 	}
-	if err := runAction(ctx, transition.Do, info, data); err != nil {
+	if err := runAction(ctx, selection.row.do, info, data); err != nil {
 		return source, &ActionError{Phase: PhaseEffect, Err: err}
 	}
 
@@ -687,20 +662,11 @@ func (i *Instance[S, E, T]) Permitted(ctx context.Context, data T) iter.Seq2[E, 
 		return func(func(E, S) bool) {}
 	}
 
-	seen := make(map[E]struct{})
 	var permits []permit[S, E]
-	for index := chart.shape.index[source]; index != -1; index = chart.shape.nodes[index].parent {
-		state := chart.shape.nodes[index].state
-		for _, event := range chart.events[state] {
-			if _, duplicate := seen[event]; duplicate {
-				continue
-			}
-			seen[event] = struct{}{}
-			selection, _, ok := chart.selectTransition(ctx, source, event, data)
-			if !ok {
-				continue
-			}
-			permits = append(permits, permit[S, E]{event, selection.info.Destination})
+	for event, h := range chart.inherited(chart.shape.index[source]) {
+		selection, _, ok := chart.selectFrom(ctx, source, event, h, data)
+		if ok {
+			permits = append(permits, permit[S, E]{selection.info.Event, selection.info.Destination})
 		}
 	}
 	return func(yield func(E, S) bool) {

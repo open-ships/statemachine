@@ -3,6 +3,7 @@ package persist_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/open-ships/statemachine"
@@ -62,6 +63,9 @@ func sqlStore[S comparable](db *sql.DB, scanState func(*sql.Row) (S, uint64, err
 
 			from, version, err := scanState(tx.QueryRowContext(ctx,
 				`SELECT state, version FROM aggregates WHERE id = ?`, id))
+			if errors.Is(err, sql.ErrNoRows) {
+				return zero, errors.Join(persist.ErrNotFound, err)
+			}
 			if err != nil {
 				return zero, err
 			}
@@ -91,9 +95,10 @@ func sqlStore[S comparable](db *sql.DB, scanState func(*sql.Row) (S, uint64, err
 }
 
 // A transactional FuncStore passes the same transaction to the transition
-// effect and the conditional state write. The stable command ID prevents an
-// application retry from enqueueing a second outbox record; delivery remains
-// at-least-once, so the relay and consumer must still be idempotent.
+// effect and the conditional state write. The outbox has a unique command_id.
+// A collision or skipped insert aborts this transaction. To recognize a retry after an ambiguous
+// commit, load the prior command and check the order, event and payload before
+// returning its recorded outcome. Relays and consumers still need idempotency.
 func ExampleFuncStore() {
 	type State string
 	type Event string
@@ -113,12 +118,21 @@ func ExampleFuncStore() {
 		{
 			From: Pending, Event: Pay, To: Paid,
 			Do: func(ctx context.Context, command *Command) error {
-				_, err := command.Tx.ExecContext(ctx, `
+				result, err := command.Tx.ExecContext(ctx, `
 					INSERT INTO outbox (command_id, aggregate_id, event_type)
-					VALUES (?, ?, 'order.paid')
-					ON CONFLICT (command_id) DO NOTHING`,
+					VALUES (?, ?, 'order.paid')`,
 					command.CommandID, command.OrderID)
-				return err
+				if err != nil {
+					return err
+				}
+				rows, err := result.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if rows != 1 {
+					return errors.New("expected one order.paid outbox record")
+				}
+				return nil
 			},
 		},
 	})

@@ -193,7 +193,10 @@ func TestInvokePreservesCompletedCallbackErrorAtDeadline(t *testing.T) {
 	supervisor.mu.Lock()
 	change := supervisor.currentChangeLocked()
 	ctx := &expiringContext{Context: context.Background(), done: make(chan struct{})}
-	op, _ := supervisor.beginOperationLocked(context.Background(), change, PhaseInvariant)
+	base := supervisor.baseResultLocked()
+	op := supervisor.beginOperationLocked(context.Background(), change, PhaseInvariant, &base)
+	op.ctx = ctx
+	defer op.cancel()
 	supervisor.mu.Unlock()
 	defer supervisor.operationReturned(op)
 
@@ -205,7 +208,7 @@ func TestInvokePreservesCompletedCallbackErrorAtDeadline(t *testing.T) {
 		eventually(t, time.Second, func() bool { return !supervisor.Status().CallbackRunning })
 	}
 	sentinel := errors.New("mandatory check failed")
-	outcome := supervisor.invoke(op, ctx, change, PhaseInvariant, func(context.Context) error {
+	outcome := supervisor.invoke(op, change, PhaseInvariant, func(context.Context) error {
 		ctx.err = context.DeadlineExceeded
 		close(ctx.done)
 		return sentinel

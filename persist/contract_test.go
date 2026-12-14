@@ -6,6 +6,7 @@ import (
 	"math"
 	"runtime"
 	"testing"
+	"testing/synctest"
 
 	"github.com/open-ships/statemachine"
 	"github.com/open-ships/statemachine/persist"
@@ -95,4 +96,94 @@ func TestMemoryStoreRejectsNaNInitialKeys(t *testing.T) {
 		}
 	}()
 	_ = persist.NewMemoryStore(initial)
+}
+
+func TestRetainedStoreCallbackCannotStartAfterUpdate(t *testing.T) {
+	for _, mode := range []string{"omitted", "failed", "completed", "panicked"} {
+		t.Run(mode, func(t *testing.T) {
+			var retained func(context.Context, state, struct{}) (state, error)
+			store := persist.FuncStore[string, state, struct{}]{
+				UpdateFunc: func(ctx context.Context, _ string, step func(context.Context, state, struct{}) (state, error)) (state, error) {
+					retained = step
+					switch mode {
+					case "failed":
+						return draft, persist.ErrConflict
+					case "completed":
+						return step(ctx, draft, struct{}{})
+					case "panicked":
+						panic("update failed")
+					}
+					return draft, nil
+				},
+			}
+			effects := 0
+			m := machine(func(context.Context, *command) error { effects++; return nil })
+			func() {
+				if mode == "panicked" {
+					defer func() {
+						if recover() != "update failed" {
+							t.Fatal("Store panic did not propagate")
+						}
+					}()
+				}
+				result, err := persist.Step(t.Context(), store, "A", m, pay, nil)
+				if mode == "omitted" && (!errors.Is(err, persist.ErrStepNotCalled) || result.Attempted) ||
+					mode == "failed" && !errors.Is(err, persist.ErrConflict) ||
+					result.Confirmed != (mode == "completed") {
+					t.Fatalf("initial result = %+v, %v", result, err)
+				}
+			}()
+			before := effects
+			state, err := retained(t.Context(), draft, struct{}{})
+			if !errors.Is(err, persist.ErrStoreContract) || state != draft || effects != before {
+				t.Fatalf("late callback = %v, %v, effects %d -> %d", state, err, before, effects)
+			}
+		})
+	}
+}
+
+func TestStoreReturningDuringStepCannotConfirmOrStartLaterWork(t *testing.T) {
+	for _, during := range []string{"data", "effect"} {
+		t.Run(during, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				entered, release := make(chan struct{}), make(chan struct{})
+				finished := make(chan error, 1)
+				store := persist.FuncStore[string, state, struct{}]{
+					UpdateFunc: func(ctx context.Context, _ string, step func(context.Context, state, struct{}) (state, error)) (state, error) {
+						go func() {
+							_, err := step(ctx, draft, struct{}{})
+							finished <- err
+						}()
+						<-entered
+						return paid, nil
+					},
+				}
+				effects := 0
+				m := machine(func(context.Context, *command) error {
+					effects++
+					if during == "effect" {
+						close(entered)
+						<-release
+					}
+					return nil
+				})
+				result, err := persist.Step(t.Context(), store, "A", m, pay, func(struct{}) *command {
+					if during == "data" {
+						close(entered)
+						<-release
+					}
+					return &command{}
+				})
+				close(release)
+				if !errors.Is(err, persist.ErrStoreContract) || !errors.Is(err, persist.ErrStepIncomplete) ||
+					result.Confirmed || result.Attempted != (during == "effect") {
+					t.Fatalf("early return = %+v, %v", result, err)
+				}
+				if err := <-finished; !errors.Is(err, persist.ErrStoreContract) ||
+					during == "data" && effects != 0 || during == "effect" && effects != 1 {
+					t.Fatalf("detached callback = %v, effects = %d", err, effects)
+				}
+			})
+		})
+	}
 }

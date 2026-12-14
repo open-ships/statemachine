@@ -18,3 +18,13 @@ effect behind. State ownership does not make arbitrary I/O atomic: effects can
 remain partial on error, panic, cancellation, or process failure, so durable or
 physical work still requires the Store and supervised protocols documented by
 their modules.
+
+Store-backed execution closes callback admission as Update returns. A
+retained callback cannot begin another transition. An incomplete callback
+prevents confirmation. Application code runs outside the admission lock and
+already admitted effects can outlive a broken Store. The application owns
+transaction isolation, outbox identity checks and retry policy.
+
+Observers run after commit. The bounded wrapper measures context setup and
+callback completion against one deadline, preserving earlier request
+cancellation separately. A delivery timeout leaves the commit intact.
