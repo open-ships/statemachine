@@ -9,17 +9,20 @@ GOTOOLCHAIN=go1.26.8 ./scripts/check.sh
 
 The script runs vet, pinned errcheck and staticcheck, workflow lint, formatting,
 a root module-graph check, race tests with a 90% statement-coverage floor,
-pinned govulncheck for the root and separate SQLite modules, and SQLite race
-tests. The SQLite scan includes tests because its driver is a test dependency.
-The library's root module must remain free of third-party dependencies;
-`integration/sqlite` owns its test-only database dependencies. `coverage.out`
+pinned govulncheck for the root and SQLite modules, and race tests for the
+[downstream consumer](integration/compat) and SQLite adapter. The SQLite scan
+includes tests because its driver is a test dependency. The library's root
+module must remain free of third-party dependencies. `integration/sqlite`
+owns its test-only database dependencies. `coverage.out`
 is the retained coverage profile. The tools run at explicit versions without
 adding them to the library's dependency graph. In CI, the versioned
 `open-ships/ci` workflow supplies these binaries and sets `OPEN_SHIPS_CI=true`;
 the script then uses the supplied toolset. Local runs retain explicit tool
 versions as a self-contained fallback.
 
-Use `./scripts/check.sh test` for a shorter vet-and-test pass. CI uses Go 1.26.8
+Use `./scripts/check.sh test` for a shorter vet-and-test pass over the root
+and downstream consumer. Root tests run the README programs and compare
+their output. Keep each runnable Go block self-contained. CI uses Go 1.26.8
 on Linux, macOS, and Windows, runs the full source checks on Linux, and tests the
 root module separately with Go 1.27.1. The Go 1.26.0 job verifies the language
 minimum declared in `go.mod`; releases and routine checks use the maintained
@@ -60,12 +63,15 @@ those prereleases. The module and import path remain
 `github.com/open-ships/statemachine`.
 
 After 1.4.0, maintainers review exported-interface and documented-behavior changes
-for compatibility. Compatible additions require a minor baseline bump;
-compatible fixes can use patch releases. A future incompatible stable interface
-requires a new major version and Go module path. Set `VERSION` to the intended
-next baseline and document its migration before merging such a change. The
-shared release workflow uses that baseline when it exceeds existing tags and
-otherwise increments the latest patch; it cannot decide compatibility for reviewers.
+for compatibility. Keep the [consumer fixture](integration/compat) runnable
+against 1.4.0 and the checkout. It covers representative usage. Review the
+full exported API and behavior separately. Compatible additions require a
+minor baseline bump. Compatible fixes can use patch releases. A future
+incompatible stable interface requires a new major version and Go module
+path. Set `VERSION` to the intended next baseline and document its migration
+before merging such a change. The shared release workflow uses that baseline
+when it exceeds existing tags and otherwise increments the latest patch.
+Reviewers decide compatibility.
 
 Successful CI on the current `main` commit triggers the pinned shared release
 workflow. It creates an annotated tag and source release with checksums, an SBOM,

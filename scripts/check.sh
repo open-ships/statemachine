@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Shared local and CI verification. The root module stays dependency-free;
-# SQLite integration has its own module and is checked separately.
+# Shared local and CI verification. The root module stays dependency-free.
+# The downstream consumer and SQLite integration have their own modules.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export GOWORK=off
@@ -13,8 +13,10 @@ esac
 
 go version
 go vet ./...
+go -C integration/compat vet ./...
 if [ "$check_suite" = test ]; then
   go test ./...
+  go -C integration/compat test ./...
   exit 0
 fi
 
@@ -60,6 +62,7 @@ fi
 printf 'Statement coverage: %s%% (minimum %s%%)\n' "$coverage_percent" "$coverage_floor"
 
 run_tool govulncheck golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
+go -C integration/compat test -race ./...
 go -C integration/sqlite test -race ./...
 (
   cd integration/sqlite

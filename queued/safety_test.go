@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	goruntime "runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/open-ships/statemachine"
@@ -55,11 +57,10 @@ func TestCanceledQueuedRootIsRemovedBeforeItStarts(t *testing.T) {
 
 func TestRuntimeBoundEnqueueRejectsWrongRuntime(t *testing.T) {
 	var a, b *queued.Runtime[state, event, *command]
+	var foreign error
 	machine := statemachine.MustCompile([]row{
 		{From: 0, Event: start, To: 1, Do: func(ctx context.Context, data *command) error {
-			if err := b.Enqueue(ctx, first, data); !errors.Is(err, queued.ErrWrongRuntime) {
-				return err
-			}
+			foreign = b.Enqueue(ctx, never, data)
 			return a.Enqueue(ctx, first, data)
 		}},
 		{From: 1, Event: first, To: 2},
@@ -68,6 +69,9 @@ func TestRuntimeBoundEnqueueRejectsWrongRuntime(t *testing.T) {
 	b = queued.New(machine, state(0))
 	if got, err := a.Fire(context.Background(), start, &command{}); err != nil || got != 2 {
 		t.Fatalf("Fire = %v, %v", got, err)
+	}
+	if !errors.Is(foreign, queued.ErrWrongRuntime) {
+		t.Fatalf("foreign Enqueue = %v, want ErrWrongRuntime", foreign)
 	}
 	if b.State() != 0 {
 		t.Fatalf("wrong Runtime changed to %v", b.State())
@@ -139,5 +143,98 @@ func TestRuntimeOwnsCompiledMachineValue(t *testing.T) {
 func TestNewWithLimitsRejectsInvalidLimits(t *testing.T) {
 	if _, err := queued.NewWithLimits[state, event, *command](nil, 0, queued.Limits{}); !errors.Is(err, queued.ErrInvalidLimits) {
 		t.Fatalf("NewWithLimits = %v", err)
+	}
+}
+
+func TestExternalRootsDrainInAdmissionOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var seen []int
+		release := make(chan struct{})
+		machine := statemachine.MustCompile([]statemachine.Transition[int, int, int]{{
+			From: 0, Event: 0, To: 0, Do: func(_ context.Context, id int) error {
+				seen = append(seen, id)
+				if id == 0 {
+					<-release
+				}
+				return nil
+			},
+		}})
+		run, err := queued.NewWithLimits(machine, 0, queued.Limits{MaxRoots: 3, MaxRunEvents: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Establish admission order without assuming goroutine scheduling order.
+		done := make(chan error, 3)
+		for id := range 3 {
+			go func() {
+				_, err := run.Fire(context.Background(), 0, id)
+				done <- err
+			}()
+			synctest.Wait()
+			if got := run.Status().OutstandingRoots; got != id+1 {
+				t.Errorf("after admitting %d roots, outstanding = %d", id+1, got)
+			}
+		}
+		extra := make(chan error, 1)
+		go func() {
+			_, err := run.Fire(context.Background(), 0, 3)
+			extra <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-extra:
+			if !errors.Is(err, queued.ErrRootLimit) {
+				t.Errorf("fourth root = %v, want ErrRootLimit", err)
+			}
+		default:
+			t.Error("fourth root did not fail immediately")
+		}
+
+		close(release)
+		for range 3 {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+		synctest.Wait()
+		if !slices.Equal(seen, []int{0, 1, 2}) {
+			t.Errorf("root order = %v, want [0 1 2]", seen)
+		}
+	})
+}
+
+func TestCanceledRootStopsDetachedFollowUp(t *testing.T) {
+	var run *queued.Runtime[state, event, *command]
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	machine := statemachine.MustCompile([]row{
+		{From: 0, Event: start, To: 1, Do: func(ctx context.Context, data *command) error {
+			defer cancel()
+			return run.Enqueue(context.WithoutCancel(ctx), first, data)
+		}},
+		{From: 1, Event: first, To: 2},
+	})
+	run = queued.New(machine, 0)
+	if got, err := run.Fire(ctx, start, nil); got != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Fire = (%v, %v), want (1, context.Canceled)", got, err)
+	}
+}
+
+func TestAbortedRunRetiresContext(t *testing.T) {
+	var retained context.Context
+	failure := errors.New("effect failed")
+	machine := statemachine.MustCompile([]row{{
+		From: 0, Event: start, To: 1, Do: func(ctx context.Context, _ *command) error {
+			retained = ctx
+			return failure
+		},
+	}})
+	run := queued.New(machine, 0)
+	if _, err := run.Fire(context.Background(), start, nil); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	if err := run.Enqueue(retained, first, nil); !errors.Is(err, queued.ErrNotRunning) {
+		t.Fatalf("Enqueue after abort = %v, want ErrNotRunning", err)
 	}
 }
